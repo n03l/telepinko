@@ -1,0 +1,44 @@
+# Example agent: a template to copy, never started.
+#   cp -r example/config /some/folder/config      (the folder is the agent's ROOT)
+# then set the Signal account and the owner below, and edit SOUL.md / USER.md.
+# Run it with: agent.py -C /some/folder run
+# API keys are NOT stored here: they come from the environment (GEMINI_API_KEY / OPENROUTER_API_KEY).
+# The chat model is set in opencode/opencode.json, e.g. {"model": "google/gemini-3.8-flash"}.
+
+[agent]
+verbose = false       # true = log system prompt, LLM replies, tool calls/results, Signal traffic (or run with -v)
+
+[signal]
+cli = "signal-cli"                                   # path to signal-cli
+account = "+15550000000"                             # the assistant's own registered Signal account (number or ACI UUID)
+config_dir = ""                                      # optional signal-cli --config dir ("" = default)
+max_chunk = 2000                                     # long replies are split into messages of this size
+name = "Example"                                   # Signal profile name, set/updated automatically ("" = leave as is)
+
+[owner]
+# Only direct messages from this identity are accepted; everything else is ignored.
+# Several owners, each with a separate conversation: replace [owner] with [owners.<id>] tables and set
+# [agent] admin (see AGENTS.md).
+# Set the number, the UUID (ACI), or both (when both are set and Signal provides both, both must match).
+number = ""
+uuid = "00000000-0000-0000-0000-000000000000"
+
+[opencode]
+cli = "opencode"     # path to opencode, which runs the model loop (`opencode serve`, started by the agent)
+# opencode's configuration (model, skills, plugins, AGENTS.md, ...): a normal opencode config folder, by default
+# config/opencode/. Point it at ~/.config/opencode to use your own opencode setup instead.
+# config_dir = "~/.config/opencode"
+
+[files]
+keep_days = 7        # files in state/files/<date>/ are deleted after this many days
+
+[groups]
+# Signal groups (off by default). When enabled, the agent joins only groups made entirely of its owners and
+# leaves any group where someone else appears; it replies there only when @mentioned, named or replied to.
+enabled = false
+# names = ["Example"]   # words that call it in a group (default: [signal].name and its last word)
+
+[stories]
+# Signal stories (off by default): when enabled the agent can post an image story, to My Story (only while all
+# its unblocked contacts are owners) or to an owner-only group's story. See AGENTS.md.
+enabled = false

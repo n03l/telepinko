@@ -1,0 +1,6 @@
+{
+  "name": "m1ch3ll3-signal-tools",
+  "version": "0.0.1",
+  "type": "module",
+  "exports": { ".": "./src/index.ts" }
+}

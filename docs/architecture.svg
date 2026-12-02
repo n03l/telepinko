@@ -1,0 +1,140 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg viewBox="0 0 960 600" xmlns="http://www.w3.org/2000/svg" role="img"
+           aria-labelledby="architecture-title architecture-desc" id="architecture-root">
+        <title id="architecture-title">Telepinko: the pieces of one agent</title>
+        <desc id="architecture-desc">Solid edges are the way in: the owner's Signal app reaches Signal's servers
+          and signal-cli, the agent.py bridge drives signal-cli and prompts opencode serve, and opencode reaches
+          Gemini or OpenRouter. Dashed edges are the way back: opencode returns the answer and the signal-tools
+          plugin's tool calls to the bridge, which asks signal-cli to send, and signal-cli replies to the phone.
+          Everything but the phone and the model runs inside one sandbox.</desc>
+
+        <defs>
+      <style>#architecture-root { --color-paper:   #f5f5f5;
+      --color-ink:     #2d3142;
+      --color-muted:   #4f5d75;
+      --color-accent:  #bf4520;
+      --font-sans:     'Geist', system-ui, -apple-system, 'Segoe UI', sans-serif;
+      --font-serif:    'Instrument Serif', 'Noto Serif', Georgia, serif;
+      --font-mono:     'Geist Mono', ui-monospace, 'SF Mono', Menlo, Consolas, monospace; }
+      #architecture-root { font-family: var(--font-sans); color: var(--color-ink); }
+      #architecture-root .diagram-container { width: 100%; overflow-x: auto; }
+      @media print {
+#architecture-root .diagram-container { overflow-x: visible; }
+}</style>
+          <pattern id="architecture-dots" width="22" height="22" patternUnits="userSpaceOnUse">
+            <circle cx="1" cy="1" r="0.9" fill="#2d3142" fill-opacity="0.10"/>
+          </pattern>
+          <marker id="architecture-arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+            <polygon points="0 0, 8 3, 0 6" fill="#4f5d75"/>
+          </marker>
+          <marker id="architecture-arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+            <polygon points="0 0, 8 3, 0 6" fill="#bf4520"/>
+          </marker>
+          <marker id="architecture-arrow-link" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+            <polygon points="0 0, 8 3, 0 6" fill="#2e5aa8"/>
+          </marker>
+        </defs>
+
+        <rect width="100%" height="100%" fill="#f5f5f5"/>
+        <rect width="100%" height="100%" fill="url(#architecture-dots)" opacity="0.55"/>
+
+        <!-- Zone: the sandbox (drawn before arrows and nodes) -->
+        <rect x="48" y="216" width="864" height="152" rx="8"
+              fill="#2d3142" stroke="#2d3142" stroke-width="0.8" fill-opacity="0.02" stroke-opacity="0.10"/>
+        <rect x="380" y="220" width="200" height="12" rx="2" fill="#f5f5f5"/>
+        <text x="480" y="229" fill="#5a6580" font-size="7" letter-spacing="0.14em"
+              font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">SANDBOX · ONE SET PER AGENT</text>
+
+        <!-- Arrows first (behind boxes): solid is the way in, dashed the way back -->
+        <line x1="184" y1="132" x2="184" y2="256" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#architecture-arrow)"/>
+        <line x1="280" y1="292" x2="384" y2="292" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#architecture-arrow)"/>
+        <line x1="576" y1="292" x2="680" y2="292" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#architecture-arrow)"/>
+        <line x1="776" y1="328" x2="776" y2="472" stroke="#2e5aa8" stroke-width="1.2" marker-end="url(#architecture-arrow-link)"/>
+        <line x1="196" y1="256" x2="196" y2="132" stroke="#4f5d75" stroke-width="1" stroke-dasharray="4,3" marker-end="url(#architecture-arrow)"/>
+        <line x1="384" y1="304" x2="280" y2="304" stroke="#4f5d75" stroke-width="1" stroke-dasharray="4,3" marker-end="url(#architecture-arrow)"/>
+        <line x1="680" y1="304" x2="576" y2="304" stroke="#4f5d75" stroke-width="1" stroke-dasharray="4,3" marker-end="url(#architecture-arrow)"/>
+
+        <!-- Arrow labels (mask, 8px clear of the stroke) -->
+        <rect x="88" y="186" width="86" height="12" rx="2" fill="#f5f5f5"/>
+        <text x="131" y="195" fill="#5a6580" font-size="8" letter-spacing="0.06em"
+              font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">SIGNAL SERVERS</text>
+
+        <rect x="204" y="186" width="40" height="12" rx="2" fill="#f5f5f5"/>
+        <text x="224" y="195" fill="#5a6580" font-size="8" letter-spacing="0.06em"
+              font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">REPLY</text>
+
+        <rect x="306" y="272" width="52" height="12" rx="2" fill="#f5f5f5"/>
+        <text x="332" y="281" fill="#5a6580" font-size="8" letter-spacing="0.06em"
+              font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">JSON-RPC</text>
+
+        <rect x="314" y="312" width="36" height="12" rx="2" fill="#f5f5f5"/>
+        <text x="332" y="321" fill="#5a6580" font-size="8" letter-spacing="0.06em"
+              font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">SEND</text>
+
+        <rect x="602" y="272" width="52" height="12" rx="2" fill="#f5f5f5"/>
+        <text x="628" y="281" fill="#5a6580" font-size="8" letter-spacing="0.06em"
+              font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">PROMPT</text>
+
+        <rect x="586" y="312" width="84" height="12" rx="2" fill="#f5f5f5"/>
+        <text x="628" y="321" fill="#5a6580" font-size="8" letter-spacing="0.06em"
+              font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">TOOLS · ANSWER</text>
+
+        <rect x="784" y="438" width="36" height="12" rx="2" fill="#f5f5f5"/>
+        <text x="802" y="447" fill="#2e5aa8" font-size="8" letter-spacing="0.06em"
+              font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">HTTPS</text>
+
+        <!-- Node: the owner's phone -->
+        <rect x="88" y="60" width="192" height="72" rx="6" fill="#f5f5f5"/>
+        <rect x="88" y="60" width="192" height="72" rx="6" fill="#4f5d75" stroke="#5a6580" stroke-width="1" fill-opacity="0.10"/>
+        <rect x="96" y="66" width="34" height="12" rx="2" fill="none" stroke="#5a6580" stroke-width="0.8" stroke-opacity="0.40"/>
+        <text x="113" y="75" fill="#5a6580" font-size="7" letter-spacing="0.08em"
+              font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">PHONE</text>
+        <text x="184" y="98" fill="#2d3142" font-size="12" font-weight="600"
+              font-family="'Geist', system-ui, sans-serif" text-anchor="middle">Signal app</text>
+        <text x="184" y="114" fill="#4f5d75" font-size="9"
+              font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">owner's phone</text>
+
+        <!-- Node: signal-cli -->
+        <rect x="88" y="256" width="192" height="72" rx="6" fill="#f5f5f5"/>
+        <rect x="88" y="256" width="192" height="72" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+        <rect x="96" y="262" width="28" height="12" rx="2" fill="none" stroke="#2d3142" stroke-width="0.8" stroke-opacity="0.40"/>
+        <text x="110" y="271" fill="#4f5d75" font-size="7" letter-spacing="0.08em"
+              font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">CLI</text>
+        <text x="184" y="294" fill="#2d3142" font-size="12" font-weight="600"
+              font-family="'Geist', system-ui, sans-serif" text-anchor="middle">signal-cli</text>
+        <text x="184" y="310" fill="#4f5d75" font-size="9"
+              font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">jsonRpc · one account</text>
+
+        <!-- Node: the bridge (focal) -->
+        <rect x="384" y="256" width="192" height="72" rx="6" fill="#f5f5f5"/>
+        <rect x="384" y="256" width="192" height="72" rx="6" fill="#bf4520" stroke="#bf4520" stroke-width="1.2" fill-opacity="0.08"/>
+        <rect x="392" y="262" width="44" height="12" rx="2" fill="none" stroke="#bf4520" stroke-width="0.8" stroke-opacity="0.40"/>
+        <text x="414" y="271" fill="#bf4520" font-size="7" letter-spacing="0.08em"
+              font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">BRIDGE</text>
+        <text x="480" y="294" fill="#2d3142" font-size="12" font-weight="600"
+              font-family="'Geist', system-ui, sans-serif" text-anchor="middle">agent.py run &lt;name&gt;</text>
+        <text x="480" y="310" fill="#4f5d75" font-size="9"
+              font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">the bridge · one agent</text>
+
+        <!-- Node: opencode -->
+        <rect x="680" y="256" width="192" height="72" rx="6" fill="#f5f5f5"/>
+        <rect x="680" y="256" width="192" height="72" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+        <rect x="688" y="262" width="32" height="12" rx="2" fill="none" stroke="#2d3142" stroke-width="0.8" stroke-opacity="0.40"/>
+        <text x="704" y="271" fill="#4f5d75" font-size="7" letter-spacing="0.08em"
+              font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">LOOP</text>
+        <text x="776" y="294" fill="#2d3142" font-size="12" font-weight="600"
+              font-family="'Geist', system-ui, sans-serif" text-anchor="middle">opencode serve</text>
+        <text x="776" y="310" fill="#4f5d75" font-size="9"
+              font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">sessions · signal-tools</text>
+
+        <!-- Node: the model -->
+        <rect x="680" y="472" width="192" height="72" rx="6" fill="#f5f5f5"/>
+        <rect x="680" y="472" width="192" height="72" rx="6" fill="#2d3142" stroke="#2d3142" stroke-width="1" fill-opacity="0.03" stroke-opacity="0.30"/>
+        <rect x="688" y="478" width="26" height="12" rx="2" fill="none" stroke="#2d3142" stroke-width="0.8" stroke-opacity="0.12"/>
+        <text x="701" y="487" fill="#5a6580" font-size="7" letter-spacing="0.08em"
+              font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">API</text>
+        <text x="776" y="510" fill="#2d3142" font-size="12" font-weight="600"
+              font-family="'Geist', system-ui, sans-serif" text-anchor="middle">Gemini / OpenRouter</text>
+        <text x="776" y="526" fill="#4f5d75" font-size="9"
+              font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">the model</text>
+      </svg>

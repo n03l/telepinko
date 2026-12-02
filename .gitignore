@@ -1,0 +1,7 @@
+/state/
+/config/
+/example-agent/state/
+.env
+__pycache__/
+*.pyc
+.pithos.toml

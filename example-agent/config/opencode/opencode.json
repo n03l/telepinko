@@ -1,0 +1,9 @@
+{
+  "model": "google/gemini-3.8-flash",
+  "compaction": {
+    "auto": true,
+    "keep": {
+      "tokens": 8000
+    }
+  }
+}
