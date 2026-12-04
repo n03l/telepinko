@@ -24,6 +24,7 @@ owners, their files, and nothing else. One process runs one assistant, in a fold
 - **Schedules**: jobs it sets when you ask ("remind me tomorrow at 9", "a briefing every weekday at 8"; the
   admin can also give other owners their own, like a daily puzzle per kid). They are opencode automations, so
   opencode keeps and times them and its UI shows them; a reply of `NOTHING` sends nothing.
+- **Polls**: it sends Signal polls, sees owners' polls and votes as they come in, and votes when asked.
 - **Its own history**: `history.jsonl` in each conversation keeps everything said, and the model reads it back
   with its own tools — `/reset` and compaction don't erase it.
 - **Stories** to My Story or to an owners-only group, plus profile name and avatar kept in sync.

@@ -320,7 +320,8 @@ class ToolboxTests(unittest.TestCase):
     def test_tables_are_exact(self):
         self.assertEqual(set(agent.Toolbox.TABLE), {"send_file", "post_story",
                                                        "message_owner", "list_schedules",
-                                                       "set_schedule", "remove_schedule", "react", "quote_reply"})
+                                                       "set_schedule", "remove_schedule", "react", "quote_reply",
+                                                       "create_poll", "vote_poll", "end_poll"})
         self.assertEqual({s["function"]["name"] for s in agent.Toolbox.SPECS}, set(agent.Toolbox.TABLE))
         self.assertEqual(set(agent.OPS), {"send", "prompt", "job"})
         self.assertEqual(set(agent.Bridge.OPS), {"tool", "context"})
@@ -1797,7 +1798,22 @@ class OnlyOwnersCanBeContacted(unittest.TestCase):
     def test_method_table_is_exact(self):
         self.assertEqual(set(agent.SIGNAL_METHODS), {
             "send", "sendTyping", "sendStory", "getAttachment", "updateProfile", "listGroups", "listContacts",
-            "updateGroup", "quitGroup", "block", "unblock", "sendReaction"})
+            "updateGroup", "quitGroup", "block", "unblock", "sendReaction", "sendPollCreate", "sendPollVote",
+            "sendPollTerminate"})
+
+    def test_polls_only_for_owners(self):
+        self.passes("sendPollCreate", {"recipient": [ME], "question": "q", "option": ["a", "b"], "noMulti": True})
+        self.refused("sendPollCreate", {"recipient": [self.STRANGER], "question": "q", "option": ["a", "b"]})
+        self.refused("sendPollCreate", {"groupId": GID, "question": "q", "option": ["a", "b"]})   # untrusted
+        self.refused("sendPollCreate", {"question": "q", "option": ["a", "b"]})                  # no recipient
+        self.refused("sendPollCreate", {"recipient": [ME], "question": "q", "option": ["a"], "evil": 1})
+        self.passes("sendPollVote", {"recipient": [ME], "pollAuthor": ME, "pollTimestamp": 5, "option": [0],
+                                     "voteCount": 1})
+        self.refused("sendPollVote", {"recipient": [ME], "pollAuthor": self.STRANGER, "pollTimestamp": 5,
+                                      "option": [0], "voteCount": 1})
+        self.refused("sendPollVote", {"recipient": [ME], "pollTimestamp": 5, "option": [0], "voteCount": 1})
+        self.passes("sendPollTerminate", {"recipient": [ME], "pollTimestamp": 5})
+        self.refused("sendPollTerminate", {"pollTimestamp": 5})
 
     def test_reactions_and_quotes_only_for_owners_messages(self):
         self.passes("sendReaction", {"recipient": [ME], "emoji": "👍", "targetAuthor": ME, "targetTimestamp": 5})
@@ -2052,6 +2068,115 @@ class SignalProxy(unittest.TestCase):
                 sig._supervise()
         self.assertEqual(len(logs.records), 2)
         self.assertIn("could not start signal-cli", logs.output[0])
+
+
+class Polls(unittest.TestCase):
+    me = {KENZO}
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        d = Path(self.tmp.name)
+        self.cfg = agent.load_config(write_agent(d, "a"))
+        (d / "st").mkdir()
+        self.tb = agent.Toolbox(d, d / "st")
+        self.a = make_agent(self.cfg, StubLLM([]), agent.Session(d / "st" / "s.json"), self.tb, d / "config")
+        self.ch = self.Chan()
+        self.tb.channel, self.tb.owner_id = self.ch, "me"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    class Chan(FakeSignal):
+        def __init__(self):
+            super().__init__({})
+            self.polls, self.votes, self.ended = [], [], []
+
+        def poll(self, question, options, multi):
+            self.polls.append((question, options, multi))
+            return 500 + len(self.polls)
+
+        def vote(self, who, ts, indexes, count):
+            self.votes.append((who, ts, indexes, count))
+
+        def end_poll(self, ts):
+            self.ended.append(ts)
+
+    def test_parse_polls_votes_and_ends(self):
+        e = dm(ME, None)
+        e["envelope"].update(timestamp=77)
+        e["envelope"]["dataMessage"] = {"pollCreate": {"question": "Dinner " + HOSTILE, "allowMultiple": False,
+                                                       "options": ["Pizza", "Pasta\nfresca", 3]}}
+        oid, m = agent.match_owner(e, OWNERS, self.me, False)
+        self.assertEqual(agent.item_kind(m, "owner"), "owner")
+        self.assertEqual(m["poll"]["options"], ["Pizza", "Pasta fresca", "?"])      # order and count kept
+        self.assertTrue(m["text"].startswith("[poll (one choice): Dinner"))
+        self.assertNotIn("\x1b", m["text"])
+        e["envelope"]["dataMessage"] = {"pollVote": {"authorUuid": KENZO, "targetSentTimestamp": 42,
+                                                     "optionIndexes": [1, 0, 1, 99, -1, "x"], "voteCount": 2}}
+        m = agent.match_owner(e, OWNERS, self.me, False)[1]
+        self.assertEqual((agent.item_kind(m, "owner"), m["poll_target"], m["poll_author"], m["vote"]),
+                         ("poll", 42, agent.AGENT, [0, 1]))
+        e["envelope"]["dataMessage"] = {"pollTerminate": {"targetSentTimestamp": 42}}
+        self.assertTrue(agent.match_owner(e, OWNERS, self.me, False)[1]["poll_end"])
+        g = gmsg(CAROL, None, pollVote={"authorUuid": ME, "targetSentTimestamp": 9, "optionIndexes": []})
+        p = agent.group_message(g, OWNERS, self.me, ["Kenzo"])
+        self.assertEqual((p["poll_author"], p["vote"], p["addressed"]), ("me", [], False))
+        g = gmsg(CAROL, None, pollCreate={"question": "Kenzo, pizza?", "options": ["yes", "no"]})
+        self.assertTrue(agent.group_message(g, OWNERS, self.me, ["Kenzo"])["addressed"])   # names it
+        stranger = gmsg("cccccccc-1111-2222-3333-444444444444", None, pollCreate={"question": "q", "options": ["a", "b"]})
+        self.assertIsNone(agent.group_message(stranger, OWNERS, self.me, ["Kenzo"]))
+        e["envelope"]["dataMessage"] = {"pollCreate": {"question": "q", "options": ["only one"]}}
+        self.assertIsNone(agent.match_owner(e, OWNERS, self.me, False)[1])         # not a valid poll, no text
+
+    def test_create_vote_end_and_context_lines(self):
+        tb, s = self.tb, self.a.session
+        for bad in ({"options": ["a", "b"]}, {"question": "q", "options": ["a"]}, {"question": "q", "options": "ab"},
+                    {"question": "q", "options": ["a", "A"]}, {"question": "q", "options": ["a", "x" * 101]},
+                    {"question": "q", "options": [str(i) for i in range(11)]}, {"question": "x" * 201, "options": ["a", "b"]},
+                    {"question": "q\x1b", "options": ["a", "b"]}, {"question": "q", "options": ["a", 3]},
+                    {"question": "q", "options": ["a", "b"], "multi": "no"}):
+            self.assertTrue(tb.call("create_poll", bad).startswith("error"), bad)
+        self.assertEqual(self.ch.polls, [])
+        self.assertEqual(tb.call("create_poll", {"question": "Dinner?", "options": ["Pizza", " Pasta "]}),
+                         "poll sent: Dinner?")
+        self.assertEqual(self.ch.polls, [("Dinner?", ["Pizza", "Pasta"], True)])
+        self.assertEqual(agent.Session(s.path).refs[-1]["poll"]["options"], ["Pizza", "Pasta"])   # saved
+        # votes from owners become context lines, no LLM call
+        for item in ({"vote": [1]}, {"vote": []}, {"vote": [0, 1], "poll_target": 1}, {"poll_end": True}):
+            agent._handle({"kind": "poll", "owner": "carol", "text": "", "poll_target": 501,
+                           "poll_author": agent.AGENT, **item}, self.a, self.ch)
+        self.assertEqual([b.split("] ", 1)[1] for b in s.backlog], [
+            '[carol] voted "Pasta" in your poll: Dinner?', "[carol] withdrew their vote in your poll: Dinner?",
+            '[carol] voted option 1, option 2 in your poll (an earlier one)', "[carol] ended their poll (an earlier one)"])
+        # the agent votes on an owner's poll and ends its own
+        s.add_ref(600, "me", "[poll …]", agent.poll_info({"question": "Città trip?", "options": ["Rome", "Milan"],
+                                                           "allowMultiple": False}))
+        self.assertIn("one answer", tb.vote_poll(["1", "Milan"]))
+        self.assertEqual(tb.vote_poll(["milan"], "citta"), "voted Milan in: Città trip?")
+        self.assertEqual(tb.vote_poll([1]), "voted Rome in: Città trip?")
+        self.assertEqual(tb.vote_poll([]), "vote withdrawn in: Città trip?")
+        self.assertEqual(self.ch.votes, [("me", 600, [1], 1), ("me", 600, [0], 2), ("me", 600, [], 3)])
+        self.assertIn("no answer 'Paris'", tb.vote_poll(["Paris"]))
+        self.assertIn("no recent poll has that", tb.vote_poll(["Rome"], "dinner"))   # its own poll isn't votable
+        self.assertEqual(tb.end_poll("dinner"), "ended the poll: Dinner?")
+        self.assertIn("no recent poll has that", tb.end_poll("citta"))               # owners' polls: not ours to end
+        self.assertEqual(self.ch.ended, [501])
+
+    def test_bad_polls_in_session_json_are_normalised(self):
+        path = Path(self.tmp.name) / "old.json"
+        path.write_text(json.dumps({"refs": [
+            {"ts": 1, "who": "me", "text": "a", "poll": {"q": "Q", "options": ["x"] * 50, "mine": -3}},
+            {"ts": 2, "who": "me", "text": "b", "poll": {"q": 5, "options": ["x", "y"]}},
+            {"ts": 3, "who": "me", "text": "c", "poll": "nope"}]}))
+        refs = agent.Session(path).refs
+        self.assertEqual((len(refs[0]["poll"]["options"]), refs[0]["poll"]["mine"]), (10, 0))
+        self.assertEqual([("poll" in r) for r in refs], [True, False, False])
+
+    def test_tools_and_prompt_need_a_channel(self):
+        plain = agent.Toolbox(Path(self.tmp.name), Path(self.tmp.name) / "st")
+        self.assertFalse({"create_poll", "vote_poll", "end_poll"} & {s["function"]["name"] for s in plain.specs()})
+        self.assertIn("error", plain.create_poll("q", ["a", "b"]))
+        self.assertIn("# Polls", self.a.system_prompt())
 
 
 class ReactionsAndQuotes(unittest.TestCase):

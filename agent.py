@@ -63,7 +63,7 @@ LIMITS = {"avatar_bytes": 5 * 1024 * 1024, "send_file_bytes": 50 * 1024 * 1024, 
           "attachments": 10, "inbound_bytes": 50 * 1024 * 1024, "vision_bytes": 7 * 1024 * 1024,
           "pdf_bytes": 15 * 1024 * 1024, "audio_bytes": 15 * 1024 * 1024,
           "jobs": 20, "job_name": 64, "job_prompt": 2000, "job_fires_per_day": 96,
-          "refs": 100, "quote_chars": 300,
+          "refs": 100, "quote_chars": 300, "poll_options": 10, "poll_option": 100, "poll_question": 200,
           "history_text": 4000}
 AGENT = "@agent"     # "who" of the agent's own messages in refs and quotes (never an owner id: see KEY_RE)
 COMBINING_RE = re.compile("[\u0300-\u036f]")
@@ -323,9 +323,9 @@ class Toolbox:
     """The only actions the LLM can take. No write access to config/."""
 
     TABLE = {"send_file", "post_story", "message_owner", "list_schedules", "set_schedule",
-             "remove_schedule", "react", "quote_reply"}
+             "remove_schedule", "react", "quote_reply", "create_poll", "vote_poll", "end_poll"}
     SCHEDULE_TOOLS = {"list_schedules", "set_schedule", "remove_schedule"}
-    CHAT_TOOLS = {"react", "quote_reply"}
+    CHAT_TOOLS = {"react", "quote_reply", "create_poll", "vote_poll", "end_poll"}
     SPECS = [
         {"type": "function", "function": {
             "name": "send_file", "description": "Send a file under files/ (e.g. one a skill created) to the owner on Signal, "
@@ -377,6 +377,24 @@ class Toolbox:
             "messages, as a Signal reply.",
             "parameters": {"type": "object", "properties": {
                 "message": {"type": "string", "description": "a few words from that message; default: the latest"}}}}},
+        {"type": "function", "function": {
+            "name": "create_poll", "description": "Send a Signal poll to this chat (see Polls in the runtime notes).",
+            "parameters": {"type": "object", "properties": {
+                "question": {"type": "string"},
+                "options": {"type": "array", "items": {"type": "string"}, "description": "2 to 10 answers"},
+                "multi": {"type": "boolean", "description": "people may pick several answers (default true)"}},
+                "required": ["question", "options"]}}},
+        {"type": "function", "function": {
+            "name": "vote_poll", "description": "Vote on an owner's recent poll. options: the answers you pick (their "
+            "text or number); an empty list withdraws your vote.",
+            "parameters": {"type": "object", "properties": {
+                "options": {"type": "array", "items": {"type": "string"}},
+                "poll": {"type": "string", "description": "a few words from its question; default: the latest"}},
+                "required": ["options"]}}},
+        {"type": "function", "function": {
+            "name": "end_poll", "description": "End one of your polls: nobody can vote any more.",
+            "parameters": {"type": "object", "properties": {
+                "poll": {"type": "string", "description": "a few words from its question; default: your latest"}}}}},
     ]
 
     def __init__(self, root: Path, state: Path, sender=None):
@@ -393,6 +411,7 @@ class Toolbox:
         self.find_group = None               # admin with groups on: name -> (group id, why), for to="group:NAME"
         self.channel = None    # Channel for react and quote_reply; None = not offered
         self.refs = lambda: []                 # the conversation's recent messages (Session.refs)
+        self.session = lambda: None            # the conversation's Session (polls are remembered in its refs)
         self.history_path = state / "history.jsonl"   # what was said, one JSON object per line: the model reads it
         self.quote: dict | None = None         # set by quote_reply: the ref this turn's reply quotes
 
@@ -426,6 +445,7 @@ class Toolbox:
             return getattr(self, name)(**{k: v for k, v in args.items()
                                                        if k in ("name", "path", "caption", "about", "to", "text", "query",
                                                                "cron", "at", "prompt", "emoji", "message",
+                                                               "question", "options", "multi", "poll",
                                                                "view_once")})
         except TypeError as e:
             return f"error: bad arguments: {e}"
@@ -509,6 +529,77 @@ class Toolbox:
             return ref
         self.quote = ref
         return f"your reply will quote: {ref['text'][:80]}"
+
+    def _find_poll(self, poll, mine: bool) -> dict | str:
+        """The newest poll ref (the agent's own if mine, else an owner's) whose question contains `poll` (case and
+        accents ignored), or an error string."""
+        if poll is not None and not isinstance(poll, str):
+            return "error: poll must be a few words from its question"
+        want = fold(" ".join((poll or "").split()))
+        refs = [r for r in self.refs() if r.get("poll") and (r["who"] == AGENT) == mine]
+        ref = next((r for r in reversed(refs) if want in fold(r["poll"]["q"])), None)
+        return ref or ("error: no recent poll has that in its question" if refs
+                       else f"error: no recent poll {'of yours' if mine else 'from an owner'}")
+
+    def create_poll(self, question=None, options=None, multi=True) -> str:
+        if self.channel is None:
+            return "error: polls are not available here"
+        n, size = LIMITS["poll_options"], LIMITS["poll_option"]
+        if not isinstance(question, str) or not 0 < len(" ".join(question.split())) <= LIMITS["poll_question"]:
+            return f"error: question: 1-{LIMITS['poll_question']} characters"
+        if not isinstance(options, list) or not 2 <= len(options) <= n or not all(
+                isinstance(o, str) and 0 < len(" ".join(o.split())) <= size for o in options):
+            return f"error: options: 2-{n} answers of 1-{size} characters each"
+        if not isinstance(multi, bool):
+            return "error: multi must be true or false"
+        q, opts = " ".join(question.split()), [" ".join(o.split()) for o in options]
+        if any(CTRL_RE.search(t) for t in [q] + opts):
+            return "error: no control characters"
+        if len({fold(o) for o in opts}) < len(opts):
+            return "error: the options must all be different"
+        ts = self.channel.poll(q, opts, multi)
+        session = self.session()
+        if ts and session:
+            poll = {"q": q, "options": opts, "multi": multi, "mine": 0}
+            session.add_ref(ts, AGENT, poll_text(poll), poll)
+            session.save()
+        return f"poll sent: {q}"
+
+    def vote_poll(self, options=None, poll=None) -> str:
+        if self.channel is None:
+            return "error: polls are not available here"
+        ref = self._find_poll(poll, mine=False)
+        if isinstance(ref, str):
+            return ref
+        p = ref["poll"]
+        if not isinstance(options, list) or len(options) > len(p["options"]):
+            return "error: options must be a list of the answers you pick"
+        idx = set()
+        for o in options:
+            o = str(o).strip() if isinstance(o, (str, int)) and not isinstance(o, bool) else ""
+            i = int(o) - 1 if o.isdigit() and 0 < int(o) <= len(p["options"]) else next(
+                (k for k, t in enumerate(p["options"]) if fold(" ".join(o.split())) == fold(t)), None) if o else None
+            if i is None:
+                return f"error: no answer {clean(o)[:100]!r}; the answers: " + "; ".join(
+                    f"{k}. {t}" for k, t in enumerate(p["options"], 1))
+            idx.add(i)
+        if len(idx) > 1 and not p["multi"]:
+            return "error: this poll takes one answer"
+        self.channel.vote(ref["who"], ref["ts"], sorted(idx), p["mine"] + 1)
+        p["mine"] += 1
+        if self.session():
+            self.session().save()
+        picked = ", ".join(p["options"][i] for i in sorted(idx))
+        return f"voted {picked} in: {p['q']}" if idx else f"vote withdrawn in: {p['q']}"
+
+    def end_poll(self, poll=None) -> str:
+        if self.channel is None:
+            return "error: polls are not available here"
+        ref = self._find_poll(poll, mine=True)
+        if isinstance(ref, str):
+            return ref
+        self.channel.end_poll(ref["ts"])
+        return f"ended the poll: {ref['poll']['q']}"
 
     def message_owner(self, to=None, text=None) -> str:
         if self.relay is None:
@@ -699,6 +790,11 @@ class Session:
                 refs = data.get("refs") if isinstance(data.get("refs"), list) else []
                 self.refs = [r for r in refs if isinstance(r, dict) and type(r.get("ts")) is int
                              and isinstance(r.get("who"), str) and isinstance(r.get("text"), str)][-LIMITS["refs"]:]
+                for r in self.refs:          # a bad poll loses its poll part, not the message
+                    if "poll" in r and not (p := poll_info(r["poll"])):
+                        del r["poll"]
+                    elif "poll" in r:
+                        r["poll"] = p
             except (ValueError, OSError) as e:
                 backup = path.with_name(f"session.corrupt-{int(time.time())}.json")
                 os.replace(path, backup)
@@ -710,12 +806,12 @@ class Session:
                 {"opencode": self.oc, "notes": self.notes, "backlog": self.backlog, "refs": self.refs},
                 ensure_ascii=False))
 
-    def add_ref(self, ts, who: str, text: str):
+    def add_ref(self, ts, who: str, text: str, poll: dict | None = None):
         """Remember a message's Signal timestamp, so reactions to it can be explained and the agent can react to
-        or quote it. who: AGENT or the owner id that wrote it."""
+        or quote it. who: AGENT or the owner id that wrote it. poll: poll_info of a poll (votes refer to it)."""
         if type(ts) is int and ts > 0 and who:
-            self.refs = (self.refs + [{"ts": ts, "who": who, "text": " ".join(text.split())[:LIMITS["quote_chars"]]}]
-                         )[-LIMITS["refs"]:]
+            self.refs = (self.refs + [{"ts": ts, "who": who, "text": " ".join(text.split())[:LIMITS["quote_chars"]],
+                                       **({"poll": poll} if poll else {})}])[-LIMITS["refs"]:]
 
     def find_ref(self, ts, who: str) -> dict | None:
         return next((r for r in reversed(self.refs) if r["ts"] == ts and r["who"] == who), None)
@@ -790,6 +886,7 @@ class Agent:
         self.cfg, self.session, self.toolbox, self.conf = cfg, session, toolbox, conf
         self.harness = harness   # Opencode: runs the model turn
         toolbox.refs = lambda: self.session.refs
+        toolbox.session = lambda: self.session
         self.label = ""                       # names the conversation in opencode and the logs
         self.owner_md: Path | None = None   # config/owners/<id>.md: about this conversation's owner
         self.group_note = ""                  # set for a group conversation (see GROUP_RUNTIME)
@@ -822,6 +919,7 @@ class Agent:
             parts.append(RELAY_RUNTIME.format(owners=self.relay_note))
         if self.toolbox.channel:
             parts.append(CHAT_RUNTIME)
+            parts.append(POLL_RUNTIME)
         if self.toolbox.story_poster:
             parts.append(STORY_RUNTIME.format(where=STORY_GROUP if self.group_note else STORY_PRIVATE))
         return "\n\n".join(parts)
@@ -1336,6 +1434,45 @@ def reaction_ref(dm: dict, me: set) -> dict | None:
     return {"reaction": clean(emoji.strip())[:16], "target": _count(r.get("targetSentTimestamp"), 2**53)}
 
 
+def poll_info(p) -> dict | None:
+    """{"q", "options", "multi", "mine"} of a poll (Signal's pollCreate, or a ref in session.json), cleaned and
+    cut to the limits; mine = how many times the agent voted on it. None without a question and 2+ options.
+    Options keep their order and count (up to the limit): votes refer to them by index."""
+    if not isinstance(p, dict):
+        return None
+    q, opts = p.get("q", p.get("question")), p.get("options")
+    if not isinstance(q, str) or not q.strip() or not isinstance(opts, list) or len(opts) < 2:
+        return None
+    multi, mine = p.get("multi", p.get("allowMultiple")), p.get("mine")
+    return {"q": clean(" ".join(q.split()))[:LIMITS["poll_question"]],
+            "options": [clean(" ".join(o.split()))[:LIMITS["poll_option"]] if isinstance(o, str) else "?"
+                        for o in opts[:LIMITS["poll_options"]]],
+            "multi": multi is not False, "mine": mine if type(mine) is int and 0 <= mine < 2**31 else 0}
+
+
+def poll_text(p: dict) -> str:
+    """How a poll reads in the conversation."""
+    return (f"[poll ({'several choices' if p['multi'] else 'one choice'}): {p['q']} — "
+            + " ".join(f"{i}. {o}" for i, o in enumerate(p["options"], 1)) + "]")
+
+
+def poll_event(dm: dict, owners: dict, me: set) -> dict | None:
+    """A vote on a poll {"poll_target": its sent timestamp, "poll_author": AGENT, an owner id or "", "vote":
+    [option indexes]} (empty = vote withdrawn), or the sender ending their poll {"poll_target", "poll_end": True};
+    None for anything else."""
+    v = dm.get("pollVote")
+    if isinstance(v, dict):
+        ids = _author_ids(v, "author", "authorUuid", "authorNumber")
+        who = AGENT if ids & me else next((o for o, ident in owners.items() if ids & identity_of(ident)), "")
+        idx = v.get("optionIndexes") if isinstance(v.get("optionIndexes"), list) else []
+        return {"poll_target": _count(v.get("targetSentTimestamp"), 2**53), "poll_author": who,
+                "vote": sorted({i for i in idx[:50] if type(i) is int and 0 <= i < LIMITS["poll_options"]})}
+    t = dm.get("pollTerminate")
+    if isinstance(t, dict):
+        return {"poll_target": _count(t.get("targetSentTimestamp"), 2**53), "poll_end": True}
+    return None
+
+
 def owner_message(params, owner: dict, me: set = frozenset(), stories: bool | None = None,
                   oid: str = "owner") -> dict | None:
     """{"text", "attachments"[, "ts", "quote", "story", "reaction", "target"]} of a direct message from the owner,
@@ -1362,12 +1499,16 @@ def owner_message(params, owner: dict, me: set = frozenset(), stories: bool | No
     if dm.get("reaction") is not None:              # a reaction to a message
         r = reaction_ref(dm, me)
         return {"text": "", "attachments": [], **r} if r else None
+    ev = poll_event(dm, {oid: owner}, me)
+    if ev:
+        return {"text": "", "attachments": [], **ev}
+    poll = poll_info(dm.get("pollCreate"))
     msg = dm.get("message")
-    text = msg.strip()[:LIMITS["text"]] if isinstance(msg, str) else ""
+    text = poll_text(poll) if poll else msg.strip()[:LIMITS["text"]] if isinstance(msg, str) else ""
     attachments = parse_attachments(dm.get("attachments"))
     if not text and not attachments:
         return None
-    out = {"text": text, "attachments": attachments, **(story or {})}
+    out = {"text": text, "attachments": attachments, **(story or {}), **({"poll": poll} if poll else {})}
     quote = quote_ref(dm, {oid: owner}, me)
     if quote:
         out["quote"] = quote
@@ -1420,8 +1561,13 @@ def group_message(params, owners: dict, me: set, names: list, stories: bool = Fa
         r = reaction_ref(dm, me)
         return {"group": gi[0], "revision": gi[1], "owner": oid, "text": "", "attachments": [],
                 "addressed": False, **r} if r else None
+    ev = poll_event(dm, owners, me)
+    if ev:
+        return {"group": gi[0], "revision": gi[1], "owner": oid, "text": "", "attachments": [], "addressed": False,
+                **ev}
+    poll = poll_info(dm.get("pollCreate"))
     msg = dm.get("message")
-    text = msg.strip()[:LIMITS["text"]] if isinstance(msg, str) else ""
+    text = poll_text(poll) if poll else msg.strip()[:LIMITS["text"]] if isinstance(msg, str) else ""
     attachments = parse_attachments(dm.get("attachments"))
     if not text and not attachments:
         return None
@@ -1434,7 +1580,7 @@ def group_message(params, owners: dict, me: set, names: list, stories: bool = Fa
     folded = text.casefold()
     addressed = addressed or any(re.search(r"(?<!\w)" + re.escape(n.casefold()) + r"(?!\w)", folded) for n in names)
     out = {"group": gi[0], "revision": gi[1], "owner": oid, "text": text, "attachments": attachments,
-           "addressed": addressed or bool(story), **(story or {})}
+           "addressed": addressed or bool(story), **(story or {}), **({"poll": poll} if poll else {})}
     quote = quote_ref(dm, owners, me)
     if quote:
         out["quote"] = quote
@@ -1723,6 +1869,9 @@ SIGNAL_METHODS = {
              "quoteTimestamp", "quoteAuthor", "quoteMessage"},                 # quoting an owner's message only
     "sendReaction": {"recipient", "groupId", "emoji", "targetAuthor", "targetTimestamp"},  # to an owner's message
     "sendTyping": {"recipient", "groupId", "stop"},                            # owners / trusted groups only
+    "sendPollCreate": {"recipient", "groupId", "question", "option", "noMulti"},  # owners / trusted groups only
+    "sendPollVote": {"recipient", "groupId", "pollAuthor", "pollTimestamp", "option", "voteCount"},  # owners' polls
+    "sendPollTerminate": {"recipient", "groupId", "pollTimestamp"},              # the agent's own polls
     "sendStory": {"attachment", "groupId"},       # trusted group, or My Story only while all contacts are owners
     "getAttachment": {"id", "recipient", "groupId"},                           # local read
     "updateProfile": {"givenName", "familyName", "avatar"},                    # the agent's own profile
@@ -1830,11 +1979,12 @@ class Signal:
         if group is not None and method not in ("listGroups", "quitGroup"):
             if not isinstance(group, str) or group not in self.trusted_groups:
                 raise RuntimeError("refusing to message a group that is not made only of owners")
-        for key in ("quoteAuthor", "targetAuthor"):
-            if (key in params or method == "sendReaction" and key == "targetAuthor") \
-                    and params.get(key) not in self.allowed:
+        required = {"sendReaction": "targetAuthor", "sendPollVote": "pollAuthor"}   # whose message it acts on
+        for key in ("quoteAuthor", "targetAuthor", "pollAuthor"):
+            if (key in params or required.get(method) == key) and params.get(key) not in self.allowed:
                 raise RuntimeError(f"refusing signal-cli {method}: {key} is not an owner")
-        if method in ("send", "sendTyping", "sendReaction") and rcpt is None and group is None:
+        if method in ("send", "sendTyping", "sendReaction", "sendPollCreate", "sendPollVote", "sendPollTerminate") \
+                and rcpt is None and group is None:
             raise RuntimeError(f"refusing signal-cli {method} without a recipient")
         if method == "sendStory" and group is None:      # My Story: goes to all of the agent's contacts
             ok, why = my_story_verdict(self._call("listContacts", {}, 60), self.owners, self.me)
@@ -1905,6 +2055,22 @@ class Signal:
     def react(self, emoji: str, who: str, ts: int, to: str | None = None, group: str | None = None):
         self._call("sendReaction", {**self._target(to, group), "emoji": emoji, "targetAuthor": self.address(who),
                                     "targetTimestamp": ts})
+
+    def poll(self, question: str, options: list, multi: bool, to: str | None = None,
+             group: str | None = None) -> int | None:
+        """Send a poll; returns its sent timestamp (what votes and the end of the poll refer to)."""
+        res = self._call("sendPollCreate", {**self._target(to, group), "question": question, "option": options,
+                                            **({} if multi else {"noMulti": True})})
+        ts = res.get("timestamp") if isinstance(res, dict) else None
+        return ts if type(ts) is int else None
+
+    def vote(self, who: str, ts: int, indexes: list, count: int, to: str | None = None, group: str | None = None):
+        """Vote on owner `who`'s poll sent at ts; count goes up by one with every vote of the agent's on it."""
+        self._call("sendPollVote", {**self._target(to, group), "pollAuthor": self.address(who), "pollTimestamp": ts,
+                                    "option": indexes, "voteCount": count})
+
+    def end_poll(self, ts: int, to: str | None = None, group: str | None = None):
+        self._call("sendPollTerminate", {**self._target(to, group), "pollTimestamp": ts})
 
     def stop(self):
         """Stop signal-cli for good (releases the account lock)."""
@@ -2002,6 +2168,15 @@ class Channel:
 
     def react(self, emoji: str, who: str, ts: int):
         self.signal.react(emoji, who, ts, self.to, self.group)
+
+    def poll(self, question: str, options: list, multi: bool) -> int | None:
+        return self.signal.poll(question, options, multi, self.to, self.group)
+
+    def vote(self, who: str, ts: int, indexes: list, count: int):
+        self.signal.vote(who, ts, indexes, count, self.to, self.group)
+
+    def end_poll(self, ts: int):
+        self.signal.end_poll(ts, self.to, self.group)
 
     def send_file(self, path: Path, caption: str = "", view_once: bool = False):
         self.signal.send_file(path, caption, self.to, self.group, view_once=view_once)
@@ -2577,6 +2752,8 @@ def item_kind(m: dict, default: str) -> str:
     """Queue kind of a parsed message: a reaction to a story or to a message, or a normal message."""
     if m.get("reaction"):
         return "story_reaction" if "story" in m else "reaction"
+    if "poll_target" in m:
+        return "poll"
     return default
 
 
@@ -2655,6 +2832,15 @@ message rather than the latest, or in a group to show whose message you answer. 
 arrive as context lines like "[time] [owner] reacted 👍 to your message: …".
 """
 
+POLL_RUNTIME = """\
+# Polls
+create_poll sends a Signal poll (2 to 10 answers): when an owner asks for one, or in a group to settle a choice
+between several people. A poll an owner sends arrives as "[poll (one choice|several choices): question — 1. …]".
+vote_poll votes on an owner's poll, only when asked or when they clearly want your vote; end_poll closes one of
+yours. Votes and ended polls arrive as context lines like "[alice] voted "Pizza" in your poll: …"; there is no
+running total, so count the votes from those lines when asked for the result.
+"""
+
 STORY_RUNTIME = """\
 # Stories
 post_story posts an image as a Signal story for 24 hours. {where}
@@ -2722,8 +2908,26 @@ def incoming_text(item: dict, agent: Agent) -> str:
     return text
 
 
+def poll_line(item: dict, session: Session) -> str:
+    """A poll event as a context line: "[alice] voted "Pizza" in your poll: Dinner?"."""
+    who = item.get("owner") or "owner"
+    author = who if item.get("poll_end") else item.get("poll_author")
+    ref = session.find_ref(item.get("poll_target"), author) if author else None
+    poll = ref.get("poll") if ref else None
+    whose = "your poll" if author == AGENT else "their poll" if author == who else \
+        f"{author}'s poll" if author else "a poll"
+    about = f"{whose}: {poll['q']}" if poll else f"{whose} (an earlier one)"
+    if item.get("poll_end"):
+        return f"[{who}] ended {about}"
+    if not item.get("vote"):
+        return f"[{who}] withdrew their vote in {about}"
+    chosen = [f'"{poll["options"][i]}"' if poll else f"option {i + 1}" for i in item["vote"]
+              if not poll or i < len(poll["options"])]
+    return f"[{who}] voted {', '.join(chosen) or '(unknown options)'} in {about}"
+
+
 def note_incoming(item: dict, agent: Agent, text: str):
-    agent.session.add_ref(item.get("ts"), item.get("owner") or agent.toolbox.owner_id, text)
+    agent.session.add_ref(item.get("ts"), item.get("owner") or agent.toolbox.owner_id, text, item.get("poll"))
 
 
 def note_sent(agent: Agent, sent):
@@ -2760,6 +2964,12 @@ def _handle(item: dict, agent: Agent, signal: Signal, more=None):
             ])[-LIMITS["backlog"]:]
             agent.session.save()
             log.info("reaction %s from %s", clean(item.get("reaction", "")), clean(item.get("owner") or "owner"))
+            return
+        if kind == "poll":               # a vote, or an owner ending their poll: context for the next turn, no LLM call
+            agent.session.backlog = (agent.session.backlog + [f"[{now_str()}] {poll_line(item, agent.session)}"]
+                                     )[-LIMITS["backlog"]:]
+            agent.session.save()
+            log.info("poll %s from %s", "end" if item.get("poll_end") else "vote", clean(item.get("owner") or "owner"))
             return
         if kind in ("owner", "group"):
             text = incoming_text(item, agent)

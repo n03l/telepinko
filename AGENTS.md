@@ -294,6 +294,19 @@ The bridge's runtime prompt and the personas expect these skills (voice both way
   - The LLM tool `react(emoji, message?)` reacts to an owner's recent message, and `quote_reply(message?)` makes
     this turn's text reply quote one. `message` is a few words from it (case and accents ignored); default:
     the latest. Only owners' messages can be targets. A reaction alone can be the answer (reply `NOTHING`).
+- **Polls** (private chats and groups):
+  - `create_poll(question, options, multi?)` sends a Signal poll: 2–10 answers of up to 100 characters, a
+    question of up to 200, `multi` (default true) lets people pick several.
+  - A poll an owner sends reaches the model as `[poll (one choice|several choices): question — 1. … 2. …]`; in a
+    group it addresses the agent only if the question names it.
+  - Votes (on anyone's poll) and owners ending their polls go to the backlog (no LLM call):
+    `voted "Pizza" in your poll: …`, `withdrew their vote in …`, `ended their poll: …` (or "an earlier one" when
+    the poll is older than the kept refs). There is no running total: the model counts the lines.
+  - `vote_poll(options, poll?)` votes on an owner's recent poll (answers by text or number, `[]` withdraws the
+    vote); `end_poll(poll?)` ends one of the agent's own. `poll` is a few words of the question; default: the
+    latest.
+  - Polls are kept in the conversation's `refs` (question, answers, and how often the agent voted, which
+    Signal's `voteCount` needs). Older Signal apps show polls as unsupported.
 - **Who:** messages only ever go to the owners, or to groups made only of owners (see Group chats). Messages from anyone else are ignored; group messages too unless `[groups] enabled`.
 - **Formatting:** Signal doesn't render markdown, so replies and `send_file` captions are converted
   (`signal_markdown`) to plain text plus signal-cli `textStyle` ranges (UTF-16 offsets, split per chunk):
@@ -323,7 +336,8 @@ The bridge's runtime prompt and the personas expect these skills (voice both way
 
 ## Rules
 - The bridge's tools are `send_file`, `post_story` (offered only where stories are enabled), `message_owner`
-  (only in private chats of agents with several owners), `react` / `quote_reply`, and `list_schedules` /
+  (only in private chats of agents with several owners), `react` / `quote_reply`, `create_poll` / `vote_poll` /
+  `end_poll`, and `list_schedules` /
   `set_schedule` / `remove_schedule` (only in private chats). Everything else the model can do is opencode's
   (shell, files, web, skills): without the sandbox it can do what you can.
 - **Only owners can be contacted.** Every signal-cli call goes through `Signal._check` and the `SIGNAL_METHODS`
@@ -333,7 +347,8 @@ The bridge's runtime prompt and the personas expect these skills (voice both way
   - a group that isn't currently trusted (only owners in it); leaving a group (`quitGroup`) is always allowed;
   - a My Story post unless every unblocked contact is an owner;
   - `block` for anyone who is an owner, and `unblock` for anyone who isn't;
-  - a reaction (`sendReaction` `targetAuthor`) or a quote (`send` `quoteAuthor`) whose author isn't an owner.
+  - a reaction (`sendReaction` `targetAuthor`), a quote (`send` `quoteAuthor`) or a vote (`sendPollVote`
+    `pollAuthor`) whose author isn't an owner.
 
 - **Strangers are blocked.** The first direct message from someone who isn't an owner is ignored, and the
   sender is blocked with signal-cli, so their later messages are dropped by signal-cli itself: no delivery

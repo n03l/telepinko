@@ -39,9 +39,9 @@ opencode running.
 
 **The bridge (`agent.py`)** owns everything that touches Signal or the owner's data:
 - receiving Signal messages: owner check, stranger blocking, group trust, attachments (sniffed by content,
-  saved to `files/`), reactions, quotes and story replies;
+  saved to `files/`), reactions, quotes, polls and votes, and story replies;
 - building the system prompt: persona `*.md`, `owners/<id>.md` and the runtime rules;
-- running the Signal-side tools (`send_file`, `post_story`, `react`, schedules, …) with all checks
+- running the Signal-side tools (`send_file`, `post_story`, `react`, polls, schedules, …) with all checks
   (paths stay in the conversation's `files/`, recipients are owners, limits);
 - sending replies: markdown to Signal text styles, chunking, typing indicator, quoting;
 - scheduled jobs as opencode automations (`set_schedule` & co. wrap opencode's API; a due job runs
@@ -93,7 +93,7 @@ the owner, and runs the turn again with a note instead of the file.
 A conversation is the admin's private chat, another owner's private chat, or a trusted group. Each has a
 directory: `state/`, `state/owners/<id>/` or `state/groups/<hash>/`, holding:
 - `session.json`: the opencode session id, plus bridge-only data (pending notes, the backlog, the last 100
-  message refs used for reactions and quotes);
+  message refs used for reactions, quotes and polls);
 - `history.jsonl`: what was said in this conversation (`ts`, `who`, `text`), one JSON object per line, appended
   by the bridge each turn — a voice message as the transcript the model heard, read from the turn's own tool
   output. It is in the model's working directory, so the model reads it back with its own shell/read/grep;
@@ -140,7 +140,7 @@ deliberate change.
 |---|---|
 | `load_config`, `load_owners` | `config.toml`, validated and normalised |
 | `Signal`, `Channel`, `GroupGuard` | signal-cli process and its checked JSON-RPC calls; who a message may go to; group trust |
-| `owner_message`, `group_message`, `save_attachments`, `sniff` | turning Signal envelopes into queue items |
+| `owner_message`, `group_message`, `poll_event`, `save_attachments`, `sniff` | turning Signal envelopes into queue items |
 | `Agent`, `Session` | one conversation: system prompt, message building, follow-ups |
 | `Toolbox` | the model's tools (`TABLE`, `SPECS`) and their checks |
 | `Opencode`, `opencode_config`, `session_rules` | the opencode server, its HTTP API and permission prompts |
