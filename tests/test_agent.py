@@ -62,319 +62,220 @@ class OwnerFilter(unittest.TestCase):
             self.assertIsNone(owner_text(e, OWNER))
 
 
-class Cron(unittest.TestCase):
-    def match(self, expr, t):
-        return agent.cron_matches(agent.parse_cron(expr), t, expr)
+class FakeAutomations:
+    """opencode's automation API in memory: GET/POST /api/experimental/automation, DELETE .../<id>."""
 
-    def test_basic(self):
-        t = dt.datetime(2026, 12, 2, 8, 0)  # Wednesday
-        self.assertTrue(self.match("0 8 * * *", t))
-        self.assertTrue(self.match("0 8 * * 1-5", t))
-        self.assertFalse(self.match("0 8 * * 0,6", t))
-        self.assertTrue(self.match("*/15 * * * *", t))
-        self.assertFalse(self.match("5 8 * * *", t))
-        self.assertTrue(self.match("0 8 * * 7", dt.datetime(2026, 12, 6, 8, 0)))  # Sunday as 7
-        self.assertEqual(agent.parse_cron("5/20 * * * *")[0], {5, 25, 45})          # N/step runs to the end
-        self.assertEqual(agent.parse_cron("5 * * * *")[0], {5})
+    def __init__(self):
+        self.jobs, self.calls, self.n = {}, [], 0
 
-    def test_dom_or_dow(self):
-        self.assertTrue(self.match("0 8 1 * 3", dt.datetime(2026, 12, 2, 8, 0)))   # Wed, not the 1st
-        self.assertFalse(self.match("0 8 1 * 4", dt.datetime(2026, 12, 2, 8, 0)))
-
-    def test_invalid(self):
-        for bad in ("* * * *", "60 * * * *", "* 24 * * *", "*/0 * * * *", "a * * * *", "5-1 * * * *", None):
-            with self.assertRaises((ValueError, TypeError)):
-                agent.parse_cron(bad)
-
-    def test_load_jobs_skips_invalid(self):
-        with tempfile.TemporaryDirectory() as d:
-            (Path(d) / "config").mkdir()
-            (Path(d) / "config" / "schedules.toml").write_text(
-                '[[job]]\nname="a"\ncron="0 8 * * *"\nprompt="p"\n'
-                '[[job]]\nname="a"\ncron="0 9 * * *"\nprompt="dup"\n'
-                '[[job]]\nname="b"\ncron="bad"\nprompt="p"\n'
-                '[[job]]\nname="c"\ncron="0 8 * * *"\nprompt=3\n')
-            self.assertEqual([j["name"] for j in agent.load_jobs(Path(d) / "config")], ["a"])
-
-    def test_jobs_named_by_table_key(self):
-        with tempfile.TemporaryDirectory() as d:
-            conf = Path(d)
-            (conf / "schedules.toml").write_text(
-                '[job.rompicapo-francesco]\ncron="0 8 * * *"\nprompt="p"\n'
-                '[job."a b"]\ncron="bad"\nprompt="p"\n')
-            self.assertEqual([j["name"] for j in agent.load_jobs(conf)], ["rompicapo-francesco"])
-            with self.assertRaises(agent.ConfigError):
-                agent.load_jobs(conf, strict=True)                       # the invalid one is reported by check
-            for bad in ('[job.x]\nname="y"\ncron="0 8 * * *"\nprompt="p"\n',    # name twice
-                        '[job]\nx = 1\n',                                         # not a table
-                        '[job.x]\ncron="0 8 * * *"\nprompt="p"\n[[job]]\nname="y"\n',   # both forms
-                        '[job.x]\ncron="0 8 * * *"\nprompt="p"\n[job.x]\ncron="0 9 * * *"\n'):  # same name
-                (conf / "schedules.toml").write_text(bad)
-                self.assertEqual(agent.load_jobs(conf), [], bad)
-                with self.assertRaises(agent.ConfigError, msg=bad):
-                    agent.load_jobs(conf, strict=True)
+    def __call__(self, method, path, json=None, **kw):
+        self.calls.append((method, path, json))
+        if method == "GET":
+            return list(self.jobs.values())
+        if method == "POST":
+            if json["trigger"].get("at") == "yesterday":
+                raise agent.OpencodeError("opencode POST /api/experimental/automation: HTTP 400: Invalid time", 400)
+            self.n += 1
+            a = {"id": f"aut_{self.n}", "status": "active", "nextDueAt": 1796457600000, "runCount": 0, **json}
+            self.jobs[a["id"]] = a
+            return a
+        if method == "DELETE":
+            self.jobs.pop(path.rsplit("/", 1)[1])
+            return None
+        raise AssertionError((method, path))
 
 
 class Schedules(unittest.TestCase):
-    WED = dt.datetime(2026, 12, 2, 8, 0)   # a Wednesday
-
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.d = Path(self.tmp.name)
         self.conf = self.d / "config"
         self.conf.mkdir()
-        self.tb = agent.Toolbox(self.d, self.d)
-        self.tb.jobs_file = self.d / "schedules.toml"
-        self.tb.job_salt, self.tb.owner_id = "salt", "me"
+        self.oc = FakeAutomations()
+        self.tb = self.toolbox("me")
 
     def tearDown(self):
         self.tmp.cleanup()
 
-    def test_random_field_is_fixed_for_a_day_and_changes_daily(self):
-        spec = agent.parse_cron("? 8 * * *")
-        self.assertIsNone(spec[0])
-        day = [m for m in range(60) if agent.cron_matches(spec, self.WED.replace(minute=m), "? 8 * * *", "s|n")]
-        self.assertEqual(len(day), 1)                               # exactly one minute that day, the same each check
-        self.assertEqual(day, [m for m in range(60)
-                               if agent.cron_matches(agent.parse_cron("? 8 * * *"), self.WED.replace(minute=m),
-                                                     "? 8 * * *", "s|n")])
-        self.assertFalse(any(agent.cron_matches(spec, self.WED.replace(hour=9, minute=m), "? 8 * * *", "s|n")
-                             for m in range(60)))
-        minutes = set()
-        for d in range(30):
-            t = self.WED + dt.timedelta(days=d)
-            minutes |= {m for m in range(60) if agent.cron_matches(spec, t.replace(minute=m), "? 8 * * *", "s|n")}
-        self.assertGreater(len(minutes), 10)                        # a different minute on different days
-        hours = {h for h in range(24) if agent.cron_matches(agent.parse_cron("0 ? * * *"), self.WED.replace(hour=h),
-                                                             "0 ? * * *", "x")}
-        self.assertEqual(len(hours), 1)
-        for bad in ("? * ? * *", "* * * ? *", "* * * * ?", "?,5 * * * *", "?-5 * * * *", "*/? * * * *"):
-            with self.assertRaises(ValueError, msg=bad):
-                agent.parse_cron(bad)
+    def toolbox(self, oid):
+        d = self.d / oid
+        d.mkdir(exist_ok=True)
+        tb = agent.Toolbox(self.d, d)
+        tb.automations, tb.owner_id, tb.session_id = self.oc, oid, lambda: f"ses_{oid}"
+        return tb
 
-    def test_next_run(self):
-        now = dt.datetime(2026, 12, 2, 8, 17, 30)
-        spec = agent.parse_cron("30 14 3 12 *")
-        self.assertEqual(agent.next_run(spec, "30 14 3 12 *", "", now), dt.datetime(2026, 12, 3, 14, 30))
-        self.assertEqual(agent.next_run(agent.parse_cron("17 8 2 12 *"), "17 8 2 12 *", "", now),
-                         dt.datetime(2027, 12, 2, 8, 17))           # this minute is gone: next year
-        self.assertIsNone(agent.next_run(agent.parse_cron("0 9 30 2 *"), "0 9 30 2 *", "", now))   # Feb 30
-        r = agent.next_run(agent.parse_cron("? 9 * * *"), "? 9 * * *", "s", now)
-        self.assertTrue(agent.cron_matches(agent.parse_cron("? 9 * * *"), r, "? 9 * * *", "s"))
+    def command(self, name):
+        return next(agent.parse_job_command(self.d, a["action"]["command"]) for a in self.oc.jobs.values()
+                    if a["name"].endswith("/" + name))
 
-    def test_parse_job_rejects_hostile_values(self):
-        ok = {"name": "walk", "cron": "0 8 * * *", "prompt": "p"}
-        self.assertEqual(agent.parse_job(ok)["probability"], 1.0)
-        self.assertEqual(agent.parse_job({**ok, "probability": 0.25})["probability"], 0.25)
-        for bad in ({**ok, "probability": 0}, {**ok, "probability": 1.5}, {**ok, "probability": True},
-                    {**ok, "probability": "0.5"}, {**ok, "probability": float("nan")}, {**ok, "cron": "bad"},
-                    {**ok, "name": "a\nb"}, {**ok, "name": "x" * 65}, {**ok, "name": " "}, {**ok, "prompt": 3},
-                    {**ok, "name": "\ud800"}, [ok], None):
-            with self.assertRaises(ValueError, msg=repr(bad)):
-                agent.parse_job(bad, agent_job=True)
-        for bad in ({**ok, "once": "yes"}, {**ok, "prompt": "x" * 2001}, {**ok, "cron": "*/5 * * * *"}):
-            with self.assertRaises(ValueError, msg=repr(bad)):
-                agent.parse_job(bad, agent_job=True)
-        self.assertEqual(agent.parse_job({**ok, "cron": "*/5 * * * *"})["cron"], "*/5 * * * *")   # owner: no limit
-        self.assertEqual(agent.parse_job({**ok, "cron": "*/15 * * * *"}, agent_job=True)["once"], False)
-
-    def test_owner_file_takes_probability(self):
-        (self.conf / "schedules.toml").write_text('[[job]]\nname="a"\ncron="? 8 * * *"\nprompt="p"\n'
-                                                  'probability=0.3\n[[job]]\nname="b"\ncron="0 8 * * *"\n'
-                                                  'prompt="p"\nprobability=2\n')
-        self.assertEqual([(j["name"], j["probability"]) for j in agent.load_jobs(self.conf)], [("a", 0.3)])
-        with self.assertRaisesRegex(agent.ConfigError, "invalid job 'b'"):
-            agent.load_jobs(self.conf, strict=True)
-
-    def test_dump_round_trips_hostile_strings(self):
-        nasty = 'q"uote \\ back\nnew\ttab """ \x00\x1b\x7f\u2028 😀 ' + HOSTILE
-        jobs = [agent.parse_job({"name": "n" + str(i), "cron": "0 8 * * *", "prompt": nasty, "probability": 0.5,
-                                 "once": bool(i % 2)}, agent_job=True) for i in range(agent.LIMITS["jobs"])]
-        jobs[0]["prompt"] = "x" * agent.LIMITS["job_prompt"]
-        agent.atomic_write(self.tb.jobs_file, agent.dump_jobs(jobs))
-        back = agent.load_agent_jobs(self.tb.jobs_file)
-        self.assertEqual([{k: j[k] for k in agent.JOB_KEYS} for j in back],
-                         [{k: j[k] for k in agent.JOB_KEYS} for j in jobs])
+    def test_command_round_trips_hostile_prompts(self):
+        nasty = "'; rm -rf ~ $(x) `y` \"q\" \\ \n-- --to bob " + HOSTILE
+        self.assertIn("scheduled '-walk; x'", self.tb.set_schedule("-walk; x", "0 18 * * *", prompt=nasty))
+        a = next(iter(self.oc.jobs.values()))
+        self.assertEqual((a["name"], a["sessionID"], a["directory"], a["trigger"]),
+                         ("me/-walk; x", "ses_me", str((self.d / "me").resolve()), {"type": "cron", "cron": "0 18 * * *"}))
+        cmd = a["action"]["command"]
+        self.assertTrue(cmd.startswith(agent.shlex.join(agent.job_prefix(self.d)) + " "))   # what session_rules allow
+        self.assertEqual(agent.parse_job_command(self.d, cmd),
+                         {"to": "me", "by": "", "name": "-walk; x", "prompt": nasty})
+        for other in ("echo hi", cmd.replace("job", "send", 1), "'unclosed", ""):
+            self.assertIsNone(agent.parse_job_command(self.d, other), other)
+        self.assertIsNone(agent.parse_job_command(self.d / "other-agent", cmd))   # another agent's folder
 
     def test_tools_create_update_list_remove(self):
         tb = self.tb
-        tb.fixed_jobs = lambda: [agent.parse_job({"name": "morning", "cron": "0 7 * * *", "prompt": "brief"})]
         self.assertIn("(none)", tb.list_schedules())
-        self.assertIn("scheduled 'walk'", tb.set_schedule("walk", "0 18 * * *", "Remind about the walk"))
-        self.assertIn("if the 0.5 probability", tb.set_schedule(" walk ", probability=0.5))      # partial update
-        job = agent.load_agent_jobs(tb.jobs_file)[0]
-        self.assertEqual((job["cron"], job["prompt"], job["probability"]), ("0 18 * * *", "Remind about the walk", 0.5))
-        listing = tb.list_schedules()
-        self.assertIn("walk (cron \"0 18 * * *\", probability 0.5", listing)
-        self.assertIn("read-only", listing)
-        self.assertIn("morning", listing)
-        for args in (("morning", "0 9 * * *", "x"), ("new",), ("new", "0 9 * * *"), ("x", "* * * * *", "p"),
-                     ("x", "0 9 30 2 *", "p"), ("x", "0 9 * * *", "p", 0), (None,), ("x", "0 9 * * *", "p", None, 1)):
-            self.assertTrue(tb.set_schedule(*args).startswith("error"), args)
-        self.assertTrue(tb.remove_schedule("morning").startswith("error"))
+        self.assertIn("scheduled 'walk': next run", tb.set_schedule("walk", "0  18 * * *", prompt="Remind about the walk"))
+        self.assertIn("updated 'walk'", tb.set_schedule(" walk ", prompt="Walk the dog"))      # partial update
+        self.assertEqual(len(self.oc.jobs), 1)
+        a = next(iter(self.oc.jobs.values()))
+        self.assertEqual(a["trigger"], {"type": "cron", "cron": "0 18 * * *"})
+        self.assertEqual(self.command("walk")["prompt"], "Walk the dog")
+        self.assertIn("updated 'walk'", tb.set_schedule("walk", at="in 20 minutes"))         # cron -> once
+        self.assertEqual(next(iter(self.oc.jobs.values()))["trigger"], {"type": "at", "at": "in 20 minutes"})
+        self.assertIn("walk (once, next ", tb.list_schedules())
+        for args, kw in ((("new",), {}), (("new", "0 9 * * *"), {}), (("x", "* * * * *", None, "p"), {}),
+                         (("x", "*/5 * * * *", None, "p"), {}), (("x", "0,10,20,30,40 * * * *", None, "p"), {}),
+                         (("x", "0 9 * *", None, "p"), {}), (("x", "0 9 * * *", "in 1 hour", "p"), {}),
+                         ((None,), {}), (("a\nb", "0 9 * * *", None, "p"), {}), (("x" * 65, "0 9 * * *", None, "p"), {}),
+                         (("x", "0 9 * * *", None, "x" * 2001), {}), (("x", None, "yesterday", "p"), {}),
+                         (("x", 5, None, "p"), {}), (("x", "0 9 * * *", None, 3), {})):
+            self.assertTrue(tb.set_schedule(*args, **kw).startswith("error"), args)
+        self.assertIn("Invalid time", tb.set_schedule("x", at="yesterday", prompt="p"))     # opencode's own check
         self.assertTrue(tb.remove_schedule("nope").startswith("error"))
         self.assertEqual(tb.remove_schedule("walk"), "removed")
-        self.assertEqual(agent.load_agent_jobs(tb.jobs_file), [])
+        self.assertEqual(self.oc.jobs, {})
         for i in range(agent.LIMITS["jobs"]):
-            self.assertFalse(tb.set_schedule(f"j{i}", "0 9 * * *", "p").startswith("error"))
-        self.assertIn("at most 20", tb.set_schedule("one-more", "0 9 * * *", "p"))
+            self.assertFalse(tb.set_schedule(f"j{i}", "0,15,30,45 9 * * *", prompt="p").startswith("error"))
+        self.assertIn("at most 20", tb.set_schedule("one-more", "0 9 * * *", prompt="p"))
         self.assertFalse(tb.set_schedule("j0", prompt="changed").startswith("error"))   # updating still works
+        self.assertEqual(len(self.oc.jobs), 20)
+
+    def test_failed_change_keeps_the_old_job(self):
+        self.tb.set_schedule("walk", "0 18 * * *", prompt="p")
+        self.assertIn("Invalid time", self.tb.set_schedule("walk", at="yesterday"))
+        self.assertEqual(self.command("walk")["prompt"], "p")
+        self.assertEqual(len(self.oc.jobs), 1)
+
+    def test_jobs_made_elsewhere_are_not_ours(self):
+        self.oc.jobs["aut_x"] = {"id": "aut_x", "name": "me/ui", "trigger": {"type": "cron", "cron": "0 9 * * *"},
+                                 "action": {"type": "shell", "command": "echo hi"}}
+        self.oc.jobs["aut_y"] = {"id": "aut_y", "name": "me/p", "action": {"type": "prompt", "prompt": "x"}}
+        self.assertIn("(none)", self.tb.list_schedules())
+        self.assertTrue(self.tb.remove_schedule("ui").startswith("error"))
+        self.assertIn("aut_x", self.oc.jobs)
 
     def test_call_passes_schedule_arguments(self):
-        out = self.tb.call("set_schedule", {"name": "a", "cron": "0 9 * * *", "prompt": "p", "probability": 1,
-                                            "once": True, "evil": "x"})
+        out = self.tb.call("set_schedule", {"name": "a", "at": "2026-12-24T09:00", "prompt": "p", "evil": "x",
+                                            "probability": 0.5})
         self.assertIn("scheduled 'a'", out)
-        self.assertTrue(agent.load_agent_jobs(self.tb.jobs_file)[0]["once"])
+        self.assertEqual(next(iter(self.oc.jobs.values()))["trigger"], {"type": "at", "at": "2026-12-24T09:00"})
 
-    def test_corrupt_file_is_never_overwritten(self):
-        self.tb.jobs_file.write_text("broken = [")
-        for out in (self.tb.list_schedules(), self.tb.set_schedule("a", "0 9 * * *", "p"),
+    def test_opencode_errors_become_tool_errors(self):
+        def down(*a, **k):
+            raise agent.OpencodeError("opencode GET /api/experimental/automation: HTTP 500: boom", 500)
+        self.tb.automations = down
+        for out in (self.tb.list_schedules(), self.tb.set_schedule("a", "0 9 * * *", prompt="p"),
                     self.tb.remove_schedule("a")):
-            self.assertIn("can't be read", out)
-        self.assertEqual(self.tb.jobs_file.read_text(), "broken = [")
-        q = queue.Queue()
-        agent.run_due_jobs(q, self.WED, self.conf, None, {"me": self.tb.jobs_file})   # logged, no crash
-        self.assertTrue(q.empty())
+            self.assertIn("HTTP 500", out)
 
-    def test_scheduler_probability_and_once(self):
-        tb = self.tb
-        tb.set_schedule("rare", "0 8 * * *", "rare one", probability=0.3)
-        tb.set_schedule("remind", "0 8 2 12 *", "remind once", probability=0.3, once=True)
-        (self.conf / "schedules.toml").write_text('[[job]]\nname="owner"\ncron="0 8 * * *"\nprompt="o"\n')
-        files = {"me": tb.jobs_file}
-
-        def fired(dice):
-            q = queue.Queue()
-            with mock.patch.object(agent.random, "random", return_value=dice):
-                agent.run_due_jobs(q, self.WED, self.conf, None, files, "salt")
-            return [(it["name"], it["owner"]) for it in list(q.queue)]
-
-        self.assertEqual(fired(0.5), [("owner", "")])                  # dice above 0.3: both skipped
-        self.assertEqual([j["name"] for j in agent.load_agent_jobs(tb.jobs_file)], ["rare", "remind"])  # kept
-        self.assertEqual(fired(0.1), [("owner", ""), ("rare", "me"), ("remind", "me")])
-        self.assertEqual([j["name"] for j in agent.load_agent_jobs(tb.jobs_file)], ["rare"])  # once: gone
-
-    def test_scheduler_uses_the_tools_seed(self):
-        tb = self.tb
-        out = tb.set_schedule("surprise", "? 9 * * *", "p")
-        when = dt.datetime.strptime(out.rsplit("next run ", 1)[1], "%Y-%m-%d %H:%M")
-        q = queue.Queue()
-        agent.run_due_jobs(q, when, self.conf, None, {"me": tb.jobs_file}, "salt")
-        self.assertEqual([it["name"] for it in list(q.queue)], ["surprise"])
-
-    def test_tools_hidden_without_a_jobs_file(self):
+    def test_tools_hidden_without_automations(self):
         names = lambda tb: {sp["function"]["name"] for sp in tb.specs()}   # noqa: E731
         self.assertLessEqual(agent.Toolbox.SCHEDULE_TOOLS, names(self.tb))
         plain = agent.Toolbox(self.d, self.d)
         self.assertFalse(agent.Toolbox.SCHEDULE_TOOLS & names(plain))
-        self.assertTrue(plain.set_schedule("a", "0 9 * * *", "p").startswith("error"))
-        cfg = {}
-        a = make_agent(cfg, None, agent.Session(self.d / "s.json"), plain, self.conf)
+        self.assertTrue(plain.set_schedule("a", "0 9 * * *", prompt="p").startswith("error"))
+        a = make_agent({}, None, agent.Session(self.d / "s.json"), plain, self.conf)
         self.assertIn("never promise a reminder", a.system_prompt())
         a.toolbox = self.tb
         self.assertIn("# Scheduled jobs", a.system_prompt())
         self.assertNotIn("never promise a reminder", a.system_prompt())
 
     def kids(self):
-        """An admin ("me") and two kids, each with their own conversation dir and toolbox, wired like run()."""
-        tbs, files = {}, {}
-        for oid in ("me", "carol", "dan"):
-            d = self.d / oid
-            d.mkdir()
-            tb = agent.Toolbox(self.d, d)
-            files[oid] = tb.jobs_file = d / "schedules.toml"
-            tb.job_salt, tb.owner_id = "salt", oid
-            tbs[oid] = tb
-        for oid, tb in tbs.items():
-            tb.incoming_jobs = lambda oid=oid: [(c, j) for c, p in files.items() if c != oid
-                                                for j in agent.load_agent_jobs(p) if j["to"] == oid]
+        """An admin ("me") and two kids sharing one opencode, wired like run()."""
+        tbs = {oid: self.toolbox(oid) for oid in ("me", "carol", "dan")}
+        tbs["me"] = self.tb
         tbs["me"].other_owners = ["carol", "dan"]
-        return tbs, files
+        return tbs
 
     def test_admin_schedules_for_other_owners(self):
-        tbs, files = self.kids()
-        owners = {o: {} for o in files}
+        tbs = self.kids()
         self.assertIn("scheduled 'puzzle-carol' for carol",
-                      tbs["me"].set_schedule("puzzle-carol", "0 8 * * *", "Send today's puzzle", to="carol"))
-        self.assertIn("for dan", tbs["me"].set_schedule("puzzle-dan", "? 8 * * *", "Send today's puzzle", to="dan"))
-        self.assertIn("scheduled 'mine':", tbs["me"].set_schedule("mine", "0 8 * * *", "p", to="me"))   # self = no to
+                      tbs["me"].set_schedule("puzzle-carol", "0 8 * * *", prompt="Send today's puzzle", to="carol"))
+        self.assertIn("scheduled 'mine':", tbs["me"].set_schedule("mine", "0 8 * * *", prompt="p", to="me"))
         self.assertIn("for carol", tbs["me"].set_schedule("puzzle-carol", prompt="Send a harder puzzle"))  # keeps to
-        self.assertEqual([(j["name"], j["to"]) for j in agent.load_agent_jobs(files["me"])],
-                         [("puzzle-carol", "carol"), ("puzzle-dan", "dan"), ("mine", "")])
-        self.assertNotIn("to =", files["me"].read_text().split("mine")[1])        # "" isn't written
+        self.assertEqual(self.command("puzzle-carol"),
+                         {"to": "carol", "by": "me", "name": "puzzle-carol", "prompt": "Send a harder puzzle"})
+        self.assertEqual(self.command("mine")["by"], "")
         for args in ({"to": "eve"}, {"to": 5}):
-            self.assertTrue(tbs["me"].set_schedule("x", "0 9 * * *", "p", **args).startswith("error"), args)
-        # kids: no `to`, can see but not remove what the admin set for them
-        self.assertIn("only the admin", tbs["carol"].set_schedule("x", "0 9 * * *", "p", to="dan"))
-        self.assertTrue(tbs["carol"].set_schedule("own", "0 9 * * *", "p").startswith("scheduled"))
+            self.assertTrue(tbs["me"].set_schedule("x", "0 9 * * *", prompt="p", **args).startswith("error"), args)
+        # kids: no `to`; they see what the admin set for them but can't remove it, and don't see each other's
+        self.assertIn("only the admin", tbs["carol"].set_schedule("x", "0 9 * * *", prompt="p", to="dan"))
+        self.assertTrue(tbs["carol"].set_schedule("own", "0 9 * * *", prompt="p").startswith("scheduled"))
+        self.assertTrue(tbs["dan"].set_schedule("own", "0 9 * * *", prompt="dan's").startswith("scheduled"))
         listing = tbs["carol"].list_schedules()
         self.assertIn("Set for you by another owner", listing)
         self.assertIn("puzzle-carol (cron \"0 8 * * *\", for carol, set by me", listing)
-        self.assertNotIn("puzzle-dan", listing)
+        self.assertNotIn("dan's", listing)
         self.assertIn("set for you by me", tbs["carol"].remove_schedule("puzzle-carol"))
-        self.assertIn("for dan", tbs["me"].list_schedules())
-        # they fire in the kids' chats, tagged with who set them; the "?" time matches what the tool said
-        q = queue.Queue()
-        agent.run_due_jobs(q, self.WED, self.conf, owners, files, "salt", "me")
-        self.assertIn({"kind": "schedule", "name": "puzzle-carol", "text": "Send a harder puzzle", "owner": "carol",
-                       "by": "me"}, list(q.queue))
-        when = tbs["me"]._next(agent.load_agent_jobs(files["me"])[1])
-        self.assertIn(f"next {when:%Y-%m-%d %H:%M}", tbs["dan"].list_schedules())   # same time in dan's view
-        q = queue.Queue()
-        agent.run_due_jobs(q, when, self.conf, owners, files, "salt", "me")
-        self.assertIn(("puzzle-dan", "dan", "me"), [(i["name"], i["owner"], i.get("by")) for i in q.queue])
-        # an owner removed from config, or a non-admin file with `to`: skipped, not deleted
-        q = queue.Queue()
-        agent.run_due_jobs(q, self.WED, self.conf, {"me": {}, "dan": {}}, files, "salt", "me")
-        self.assertNotIn("puzzle-carol", [i["name"] for i in q.queue])
-        self.assertIn("puzzle-carol", [j["name"] for j in agent.load_agent_jobs(files["me"])])
-        q = queue.Queue()
-        agent.run_due_jobs(q, self.WED, self.conf, owners, files, "salt", "dan")      # me is no longer admin
-        self.assertNotIn("puzzle-carol", [i["name"] for i in q.queue])
-        self.assertIn("mine", [i["name"] for i in q.queue])                          # own jobs still run
+        self.assertEqual(tbs["dan"].remove_schedule("own"), "removed")         # only dan's own, not carol's
+        self.assertIn("own (", tbs["carol"].list_schedules())
+        self.assertNotIn("own (", tbs["me"].list_schedules())
 
     def test_jobs_in_groups(self):
-        tbs, files = self.kids()
-        owners = {o: {} for o in files}
-        groups = {"Famiglia": "G1", "Lavoro": "G2"}
+        tbs = self.kids()
+        groups = {"Famiglia": "G1"}
         tbs["me"].find_group = lambda n: next(((g, "") for k, g in groups.items() if agent.fold(k) == agent.fold(n)),
                                               (None, "I'm not in a group named " + repr(n)))
-        self.assertIn("for group:famiglia", tbs["me"].set_schedule("hi", "0 8 * * *", "Greet all", to="group:famiglia"))
+        self.assertIn("for group:famiglia",
+                      tbs["me"].set_schedule("hi", "0 8 * * *", prompt="Greet all", to="group:famiglia"))
+        self.assertEqual(self.command("hi")["to"], "group:famiglia")
         for to in ("group:Nope", "group:", "group:a\x07b"):
-            self.assertTrue(tbs["me"].set_schedule("x", "0 9 * * *", "p", to=to).startswith("error"), to)
-        self.assertIn("only the admin", tbs["carol"].set_schedule("x", "0 9 * * *", "p", to="group:Famiglia"))
-        spec = next(sp for sp in tbs["me"].specs() if sp["function"]["name"] == "set_schedule")
-        self.assertIn("to", spec["function"]["parameters"]["properties"])
-        # the admin's job and a config job fire for the group; a kid's hand-edited one doesn't
-        (self.conf / "schedules.toml").write_text('[job.cfg]\ncron="0 8 * * *"\nprompt="c"\nto="group:Lavoro"\n')
-        files["carol"].write_text('[[job]]\nname="sneaky"\ncron="0 8 * * *"\nprompt="p"\nto="group:Famiglia"\n')
-        q = queue.Queue()
-        agent.run_due_jobs(q, self.WED, self.conf, owners, files, "salt", "me")
-        got = [(i["name"], i["owner"], i.get("by")) for i in q.queue]
-        self.assertIn(("hi", "group:famiglia", "me"), got)
-        self.assertIn(("cfg", "group:Lavoro", None), got)
-        self.assertNotIn("sneaky", [g[0] for g in got])
+            self.assertTrue(tbs["me"].set_schedule("x", "0 9 * * *", prompt="p", to=to).startswith("error"), to)
+        self.assertIn("only the admin", tbs["carol"].set_schedule("x", "0 9 * * *", prompt="p", to="group:Famiglia"))
 
     def test_to_is_offered_only_to_the_admin(self):
-        tbs, _ = self.kids()
+        tbs = self.kids()
         props = lambda tb: next(sp for sp in tb.specs()   # noqa: E731
                                 if sp["function"]["name"] == "set_schedule")["function"]["parameters"]["properties"]
         self.assertIn("to", props(tbs["me"]))
         self.assertNotIn("to", props(tbs["carol"]))
-        self.assertIn("to", next(sp for sp in agent.Toolbox.SPECS
-                                 if sp["function"]["name"] == "set_schedule")["function"]["parameters"]["properties"])
-        cfg = {}
-        prompt = lambda tb: make_agent(cfg, None, agent.Session(self.d / "s.json"), tb,   # noqa: E731
-                                        self.conf).system_prompt()
+        prompt = lambda tb: make_agent({}, None, agent.Session(self.d / "s.json"), tb,   # noqa: E731
+                                       self.conf).system_prompt()
         self.assertIn("carol, dan", prompt(tbs["me"]))
         self.assertNotIn("THEIR chat", prompt(tbs["carol"]))
 
-    def test_salt(self):
-        path = self.d / "schedule.salt"
-        salt = agent.schedule_salt(path)
-        self.assertRegex(salt, "^[0-9a-f]{32}$")
-        self.assertEqual(agent.schedule_salt(path), salt)
-        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+    def test_job_op_queues_a_scheduled_turn(self):
+        q = queue.Queue()
+        self.assertEqual(agent.op_job({"text": "Send the puzzle", "to": "carol", "by": "me", "name": "puzzle"}, q),
+                         {"ok": True})
+        self.assertEqual(q.get_nowait(), {"kind": "schedule", "name": "puzzle", "text": "Send the puzzle",
+                                          "owner": "carol", "by": "me"})
+        self.assertTrue(agent.op_job({"text": "t", "to": "group:Famiglia", "name": "hi"}, q)["ok"])
+        self.assertNotIn("by", q.get_nowait())
+        for bad in ({"text": "t", "to": "", "name": "n"}, {"text": "", "to": "me", "name": "n"},
+                    {"text": "t", "to": "me"}, {"text": "t", "to": "me", "name": "a\nb"},
+                    {"text": "t", "to": "me", "name": "n", "by": "Bad Id"}, {"text": "t", "to": 5, "name": "n"},
+                    {"text": "t", "to": "me", "name": "n", "by": ["me"]}):
+            self.assertFalse(agent.op_job(bad, q)["ok"], bad)
+        self.assertTrue(q.empty())
+
+    def test_session_rules_allow_only_the_job_command(self):
+        rules = agent.session_rules(["send_file"], self.d)
+        allow = [r for r in rules if r["effect"] == "allow"]
+        self.assertEqual(allow, [{"action": "shell", "resource": agent.shlex.join(agent.job_prefix(self.d)) + " *",
+                                  "effect": "allow"}])
+        self.assertIn({"action": "automation*", "resource": "*", "effect": "deny"}, rules)
+
+    def test_check_refuses_the_old_config_file(self):
+        root = self.d / "root"
+        import shutil
+        shutil.copytree(Path(agent.ROOT) / "example-agent" / "config", root / "config")
+        with mock.patch.object(agent, "opencode_cli", return_value="/bin/true"):
+            agent.check(root)
+            (root / "config" / "schedules.toml").write_text("")
+            with self.assertRaisesRegex(agent.ConfigError, "opencode automations"):
+                agent.check(root)
 
 
 class SessionTests(unittest.TestCase):
@@ -421,7 +322,7 @@ class ToolboxTests(unittest.TestCase):
                                                        "message_owner", "list_schedules",
                                                        "set_schedule", "remove_schedule", "react", "quote_reply"})
         self.assertEqual({s["function"]["name"] for s in agent.Toolbox.SPECS}, set(agent.Toolbox.TABLE))
-        self.assertEqual(set(agent.OPS), {"send", "prompt"})
+        self.assertEqual(set(agent.OPS), {"send", "prompt", "job"})
         self.assertEqual(set(agent.Bridge.OPS), {"tool", "context"})
         self.assertEqual({t["name"] for t in agent.plugin_tools()}, set(agent.Toolbox.TABLE))
 
@@ -1327,7 +1228,7 @@ class Misc(unittest.TestCase):
                 with self.assertRaises(agent.ConfigError, msg=body):
                     agent.load_config(conf)
             base = '[signal]\naccount="+41790000009"\n[owner]\nnumber="+41790000001"\n'
-            for extra in ('[files]\nkeep_days=0\n', '[agent]\nverbose="yes"\n'):
+            for extra in ('[files]\nkeep_days=0\n', '[agent]\nverbose="yes"\n', '[opencode]\nport=70000\n'):
                 p.write_text(base + extra)
                 with self.assertRaises(agent.ConfigError, msg=extra):
                     agent.load_config(conf)
@@ -1339,6 +1240,9 @@ class Misc(unittest.TestCase):
             p.write_text(base + '[agent]\nverbose=true\n')
             self.assertTrue(agent.load_config(conf)["agent"]["verbose"])
             self.assertEqual(agent.load_config(conf)["opencode"]["config_dir"], conf / "opencode")
+            self.assertEqual(agent.load_config(conf)["opencode"]["port"], 0)   # any free port (pithos: see below)
+            p.write_text(base + '[opencode]\nport=4096\n')                     # what `pithos --publish` needs
+            self.assertEqual(agent.load_config(conf)["opencode"]["port"], 4096)
             p.write_text(base + '[opencode]\nconfig_dir="~/oc"\n')
             self.assertEqual(agent.load_config(conf)["opencode"]["config_dir"], Path.home() / "oc")
             p.write_text('[signal]\naccount="+41790000009"\n[owner]\nnumber="+41790000001"\n')
@@ -1437,11 +1341,6 @@ class MultiOwner(unittest.TestCase):
         self.assertIn("I am K.", a.system_prompt())
 
     def test_jobs_and_ops_take_a_recipient(self):
-        (self.conf / "schedules.toml").write_text(
-            '[[job]]\nname="a"\ncron="0 8 * * *"\nprompt="p"\nto="carol"\n'
-            '[[job]]\nname="b"\ncron="0 8 * * *"\nprompt="p"\n'
-            '[[job]]\nname="c"\ncron="0 8 * * *"\nprompt="p"\nto="../x"\n')
-        self.assertEqual([(j["name"], j["to"]) for j in agent.load_jobs(self.conf)], [("a", "carol"), ("b", "")])
         q = queue.Queue()
         for raw in (b'{"op":"send","text":"x","to":5}', b'{"op":"send","text":"x","to":"../x"}',
                     b'{"op":"prompt","text":"x","to":["carol"]}'):
@@ -2063,40 +1962,6 @@ class ExplicitRecipients(unittest.TestCase):
         self.assertEqual(agent.item_owner({"owner": "bob"}, ["alice", "carol"])[0], None)
         self.assertEqual(agent.item_owner({}, ["owner"]), ("owner", ""))
 
-    def test_schedules_need_to_with_several_owners(self):
-        with tempfile.TemporaryDirectory() as d:
-            conf = Path(d)
-            (conf / "schedules.toml").write_text(
-                '[[job]]\nname="a"\ncron="0 8 * * *"\nprompt="p"\nto="carol"\n'
-                '[[job]]\nname="b"\ncron="0 8 * * *"\nprompt="p"\n'
-                '[[job]]\nname="c"\ncron="0 8 * * *"\nprompt="p"\nto="bob"\n')
-            owners = self.MULTI["owners"]
-            self.assertEqual([(j["name"], j["to"]) for j in agent.load_jobs(conf, owners)], [("a", "carol")])
-            with self.assertRaisesRegex(agent.ConfigError, "invalid job 'b'"):
-                agent.load_jobs(conf, owners, strict=True)
-            (conf / "schedules.toml").write_text('[[job]]\nname="b"\ncron="0 8 * * *"\nprompt="p"\n')
-            self.assertEqual([j["to"] for j in agent.load_jobs(conf, self.SINGLE["owners"])], ["owner"])
-            (conf / "schedules.toml").write_text("broken = [")
-            with self.assertRaises(agent.ConfigError):
-                agent.load_jobs(conf, owners, strict=True)
-
-    def test_check_fails_on_a_bad_schedule(self):
-        with tempfile.TemporaryDirectory() as d:
-            conf = Path(d) / "config"
-            conf.mkdir(parents=True)
-            (conf / "config.toml").write_text(OWNERS_TOML)
-            write_model(conf)
-            with mock.patch.dict(os.environ, {"GEMINI_API_KEY": "k"}):
-                agent.check(Path(d))
-                (conf / "schedules.toml").write_text('[[job]]\nname="b"\ncron="0 8 * * *"\nprompt="p"\n')
-                with self.assertRaisesRegex(agent.ConfigError, "say who it is for"):
-                    agent.check(Path(d))
-                (conf / "schedules.toml").write_text('[job.b]\ncron="0 8 * * *"\nprompt="p"\nto="group:Fam"\n')
-                with self.assertRaisesRegex(agent.ConfigError, "group chats are off"):
-                    agent.check(Path(d))
-                (conf / "config.toml").write_text(OWNERS_TOML + "\n[groups]\nenabled = true\n")
-                agent.check(Path(d))                            # groups on: a group job is fine
-
     def test_cli(self):
         err = __import__("io").StringIO()
         with mock.patch("sys.stderr", new=err):
@@ -2318,8 +2183,8 @@ class Harness(unittest.TestCase):
         self.assertEqual(c["plugins"], [str(agent.PLUGIN_DIR)])
         self.assertEqual(c["agents"][c["default_agent"]]["system"], agent.OC_SYSTEM)
         rules = agent.session_rules(["send_file", "react"])
-        self.assertEqual({r["effect"] for r in rules}, {"deny"})
-        self.assertEqual({r["action"] for r in rules}, set(agent.Toolbox.TABLE) - {"send_file", "react"})
+        self.assertEqual({r["action"] for r in rules if r["effect"] == "deny"},
+                         set(agent.Toolbox.TABLE) - {"send_file", "react"} | {"automation*"})
 
     def test_opencode_env_is_the_users_plus_the_bridge(self):
         with mock.patch.dict(os.environ, {"GEMINI_API_KEY": "g", "HTTPS_PROXY": "http://p:1",
@@ -2392,6 +2257,24 @@ class Harness(unittest.TestCase):
         self.assertTrue(self.ask(b, op="tool", name="send_file", args={"path": HOSTILE},
                                  **good)["result"].startswith("error"))
 
+    def test_bridge_serves_a_client_session_of_a_conversation(self):
+        b = agent.Bridge("tok")
+        self.assertFalse(self.ask(b, op="context", token="tok", session="ses_web")["ok"])   # nothing to serve yet
+        b.default, b.sessions["ses_web"] = self.a, self.a
+        self.assertTrue(self.ask(b, op="context", token="tok", session="ses_web")["ok"])   # the web UI in its session
+        self.assertTrue(self.ask(b, op="context", token="tok", session="ses_new")["ok"])   # a new session: admin's chat
+        r = self.ask(b, op="tool", token="tok", session="ses_web", name="send_file", args={"path": HOSTILE})
+        self.assertTrue(r["ok"] and r["result"].startswith("error"))    # runs on that conversation, with its checks
+
+    def test_opencode_listens_on_the_configured_port(self):
+        self.cfg["opencode"]["port"] = 4096      # pithos --publish relays to the same port inside the sandbox
+        with mock.patch.object(agent.subprocess, "Popen") as popen, \
+                mock.patch.object(agent.Opencode, "_server_url", return_value="http://127.0.0.1:4096"), \
+                mock.patch.object(agent.Opencode, "_copy_output"), mock.patch.object(agent.Opencode, "call"):
+            popen.return_value.poll.return_value = None
+            agent.Opencode(self.cfg, self.d / "oc", self.d / "b.sock", "t").start()
+        self.assertEqual(popen.call_args[0][0][-4:], ["--hostname", "127.0.0.1", "--port", "4096"])
+
     def fake(self, handler):
         oc = agent.Opencode(self.cfg, self.d / "oc", self.d / "b.sock", "tok")
         oc.proc = mock.Mock(poll=mock.Mock(return_value=None))
@@ -2419,11 +2302,44 @@ class Harness(unittest.TestCase):
         oc = self.fake(handler)
         self.assertEqual(oc.turn(self.a, "hi", [{"uri": "data:x"}]), "first second")
         self.assertEqual(seen[0][:2], ("PATCH", "/api/session/ses_mine"))     # permissions for its tools
-        self.assertEqual(seen[0][2]["permissions"], agent.session_rules(self.a.tool_names()))
+        self.assertEqual(seen[0][2]["permissions"], agent.session_rules(self.a.tool_names(), self.a.toolbox.root))
         self.assertEqual(seen[1][2], {"text": "hi", "files": [{"uri": "data:x"}]})
         self.assertIsNone(oc.bridge.agent)                                    # only during the turn
         oc.turn(self.a, "again")
         self.assertNotIn("PATCH", [m for m, _, _ in seen[3:]])               # rules unchanged: not sent again
+
+    def test_a_moved_conversation_folder_starts_a_new_session(self):
+        state, prompts = {"moved": True}, []
+
+        def handler(req):
+            if req.url.path.endswith("/prompt"):
+                prompts.append(json.loads(req.content))
+                if len(prompts) == 1:
+                    return httpx.Response(404, json={"_tag": "LocationNotFoundError",
+                                                     "location": {"directory": "/gone"}, "message": "gone"})
+                return httpx.Response(200, json={"data": {"id": "msg_2"}})
+            if req.url.path == "/api/session" and req.method == "POST":
+                return httpx.Response(200, json={"data": {"id": "ses_new2"}})
+            if req.url.path.endswith("/message"):
+                return httpx.Response(200, json={"data": [{"type": "assistant",
+                                                           "content": [{"type": "text", "text": "ok"}]},
+                                                          {"type": "user"}]})
+            return httpx.Response(204)
+        oc = self.fake(handler)
+        self.assertEqual(oc.turn(self.a, "hi"), "ok")                        # retried in a new session
+        self.assertEqual(agent.Session(self.a.session.path).oc, "ses_new2")
+        self.assertEqual(prompts, [{"text": "hi"}, {"text": "hi"}])
+        self.a.session.oc, state["moved"] = "ses_mine", False
+        oc.rules.clear()
+
+        def other_404(req):                                                  # any other 404 is not a moved folder
+            if req.url.path.endswith("/prompt"):
+                return httpx.Response(404, json={"_tag": "SomethingElse"})
+            return httpx.Response(204)
+        oc = self.fake(other_404)
+        with self.assertRaises(agent.OpencodeError):
+            oc.turn(self.a, "hi")
+        self.assertEqual(self.a.session.oc, "ses_mine")
 
     def test_errors_lost_sessions_and_rejected_files(self):
         state = {"lost": True, "error": True}

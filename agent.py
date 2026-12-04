@@ -3,9 +3,10 @@
 
 Usage:
   agent.py [-C ROOT] run [-v]                   run the agent whose config/ and state/ are in ROOT (default: .)
-  agent.py [-C ROOT] check                      validate its code, config and schedules
+  agent.py [-C ROOT] check                      validate its code and config
   agent.py [-C ROOT] send [--to OWNER] "text"   Signal notification to an owner (no LLM)
   agent.py [-C ROOT] prompt [--to OWNER] "text" a turn in that owner's conversation; reply on Signal and stdout
+  agent.py [-C ROOT] job --to OWNER NAME "text"  a scheduled job firing (opencode runs it; see set_schedule)
 --to is required when the agent has several owners; send and prompt also take --to "group:GROUP NAME". -v (or
 [agent] verbose = true) logs the system prompt, model replies, tool calls and results, and Signal traffic. The
 model loop runs in `opencode serve`; this process is the Signal bridge.
@@ -25,10 +26,10 @@ import logging.handlers
 import mimetypes
 import os
 import queue
-import random
 import re
 import select
 import secrets
+import shlex
 import shutil
 import signal
 import socket
@@ -53,7 +54,7 @@ DEFAULTS = {
     "files": {"keep_days": 7},
     "groups": {"enabled": False, "names": []},
     "stories": {"enabled": False},
-    "opencode": {"cli": "opencode", "config_dir": ""},
+    "opencode": {"cli": "opencode", "config_dir": "", "port": 0},
 }
 LIMITS = {"avatar_bytes": 5 * 1024 * 1024, "send_file_bytes": 50 * 1024 * 1024, "caption": 2000, "text": 10000,
           "request_bytes": 65536,
@@ -301,6 +302,9 @@ def load_config(conf: Path) -> dict:
     for section, key in (("files", "keep_days"), ("signal", "max_chunk")):
         if cfg[section][key] < 1:
             raise ConfigError(f"[{section}].{key} must be positive")
+    port = cfg["opencode"]["port"]
+    if not 0 <= port <= 65535:
+        raise ConfigError(f"[opencode].port must be 0 (any free port) or 1..65535, got {port}")
     oc_dir = cfg["opencode"]["config_dir"]
     cfg["opencode"]["config_dir"] = Path(oc_dir).expanduser() if oc_dir else conf / "opencode"
     cfg["conf"] = conf
@@ -344,17 +348,17 @@ class Toolbox:
                 "to": {"type": "string"}, "text": {"type": "string"}}, "required": ["to", "text"]}}},
         {"type": "function", "function": {
             "name": "list_schedules", "description": "List the jobs scheduled in this chat (yours, and the "
-            "owner's read-only ones) with their next possible run.",
+            "read-only ones another owner set for you) with their next run.",
             "parameters": {"type": "object", "properties": {}}}},
         {"type": "function", "function": {
             "name": "set_schedule", "description": "Create a scheduled job, or change the one with this name "
             "(fields left out stay as they are). See Scheduled jobs in the runtime notes. Returns the next run.",
             "parameters": {"type": "object", "properties": {
                 "name": {"type": "string", "description": "short unique name"},
-                "cron": {"type": "string", "description": "minute hour day month weekday, local time; ? = random"},
+                "cron": {"type": "string", "description": "repeating: minute hour day month weekday, local time"},
+                "at": {"type": "string", "description": "once: a local time like 2026-10-27T09:00, or "
+                       "\"in 20 minutes\" (instead of cron)"},
                 "prompt": {"type": "string", "description": "the instruction you will get when it fires"},
-                "probability": {"type": "number", "description": "chance it runs at each match, >0 to 1 (default 1)"},
-                "once": {"type": "boolean", "description": "run once, then delete (default false)"},
                 "to": {"type": "string", "description": "id of another owner it runs for, or group:<group name> "
                        "to run it in that Signal group (default: this owner)"}},
                 "required": ["name"]}}},
@@ -382,13 +386,11 @@ class Toolbox:
         self.sender = sender   # callable(path, caption) that sends a file to the owner; None outside `run`
         self.story_poster = None   # callable(path, about) -> str that posts a story; None = stories unavailable
         self.relay = None          # callable(to, text) -> str that messages another owner; None = unavailable
-        self.jobs_file: Path | None = None   # this conversation's own schedules.toml; None = no schedule tools
-        self.fixed_jobs = lambda: []         # the owner's config jobs for this conversation (read-only)
-        self.job_salt = ""                   # seeds "?" times exactly like the scheduler (see run_due_jobs)
+        self.automations = None              # callable(method, path, json=...): opencode's API; None = no schedules
+        self.session_id = lambda: ""         # this conversation's opencode session (the jobs it creates belong to it)
         self.owner_id = ""                   # this conversation's owner
         self.other_owners: list[str] = []    # owners set_schedule may target with `to`: only the admin's, if any
         self.find_group = None               # admin with groups on: name -> (group id, why), for to="group:NAME"
-        self.incoming_jobs = lambda: []      # [(creator, job)]: jobs other owners set for this one (read-only)
         self.channel = None    # Channel for react and quote_reply; None = not offered
         self.refs = lambda: []                 # the conversation's recent messages (Session.refs)
         self.history_path = state / "history.jsonl"   # what was said, one JSON object per line: the model reads it
@@ -399,7 +401,7 @@ class Toolbox:
         hidden = {"post_story"} if not self.story_poster else set()
         if not self.relay:
             hidden.add("message_owner")
-        if self.jobs_file is None:
+        if self.automations is None:
             hidden |= self.SCHEDULE_TOOLS
         if self.channel is None:
             hidden |= self.CHAT_TOOLS
@@ -423,8 +425,7 @@ class Toolbox:
         try:
             return getattr(self, name)(**{k: v for k, v in args.items()
                                                        if k in ("name", "path", "caption", "about", "to", "text", "query",
-                                                               "cron", "prompt",
-                                                               "probability", "once", "emoji", "message",
+                                                               "cron", "at", "prompt", "emoji", "message",
                                                                "view_once")})
         except TypeError as e:
             return f"error: bad arguments: {e}"
@@ -521,41 +522,69 @@ class Toolbox:
         except RuntimeError as e:
             return f"error: {e}"
 
-    def _next(self, j: dict, creator: str = "") -> dt.datetime | None:
-        """Next run, seeded like run_due_jobs: by the owner whose file (or config `to`) the job is in."""
-        return next_run(j["spec"], j["cron"], f"{self.job_salt}|{creator or self.owner_id}|{j['name']}",
-                        dt.datetime.now())
-
-    def _describe_job(self, j: dict, creator: str = "") -> str:
-        nxt = self._next(j, creator)
-        bits = [f'cron "{j["cron"]}"'] + ([f"probability {j['probability']:g}"] if j["probability"] < 1 else []) \
-            + (["once"] if j.get("once") else []) + ([f"for {j['to']}"] if j.get("to") else []) \
-            + ([f"set by {creator}"] if creator else []) + [f"next {nxt:%Y-%m-%d %H:%M}" if nxt else "never runs"]
-        return f"- {j['name']} ({', '.join(bits)}): {j['prompt']}"
-
-    def list_schedules(self) -> str:
-        if self.jobs_file is None:
-            return "error: scheduling is not available here"
-        try:
-            mine = load_agent_jobs(self.jobs_file)
-        except ValueError as e:
-            return f"error: your schedules file can't be read ({e}); the owner has to fix or delete it"
-        out = "Your jobs:\n" + ("\n".join(map(self._describe_job, mine)) or "(none)")
-        fixed = self.fixed_jobs()
-        if fixed:
-            out += "\nSet by the owner in config (read-only):\n" + "\n".join(map(self._describe_job, fixed))
-        incoming = self.incoming_jobs()
-        if incoming:
-            out += "\nSet for you by another owner (read-only):\n" + "\n".join(
-                self._describe_job(j, creator) for creator, j in incoming)
+    def _jobs(self) -> list[dict]:
+        """This agent's jobs in opencode, as {id, name, to, by, prompt, info}: those whose command job_command
+        made for this agent's folder (anything else, e.g. made in opencode's UI, isn't ours)."""
+        out = []
+        for a in self.automations("GET", AUTOMATIONS) or []:
+            action = a.get("action") if isinstance(a, dict) else None
+            cmd = action.get("command") if isinstance(action, dict) and action.get("type") == "shell" else None
+            job = parse_job_command(self.root, cmd) if isinstance(cmd, str) else None
+            if job and isinstance(a.get("id"), str):
+                out.append({**job, "id": a["id"], "info": a})
         return out
 
-    def set_schedule(self, name=None, cron=None, prompt=None, probability=None, once=None, to=None) -> str:
-        if self.jobs_file is None:
+    def _creator(self, j: dict) -> str:
+        return j["by"] or j["to"]
+
+    @staticmethod
+    def _describe_job(j: dict, note: str = "") -> str:
+        a = j["info"]
+        trig = a.get("trigger") if isinstance(a.get("trigger"), dict) else {}
+        bits = [f'cron "{trig.get("cron")}"' if trig.get("type") == "cron" else "once"]
+        bits += [f"for {j['to']}"] if j["by"] else []
+        bits += [note] if note else []
+        due = a.get("nextDueAt")
+        bits += [f"next {dt.datetime.fromtimestamp(due / 1000):%Y-%m-%d %H:%M}" if isinstance(due, int)
+                 else str(a.get("status") or "done")]
+        if a.get("lastOutcome"):
+            bits.append(f"last run: {a['lastOutcome']}")
+        return f"- {clean(j['name'])} ({clean(', '.join(map(str, bits)))}): {clean(j['prompt'])}"
+
+    def list_schedules(self) -> str:
+        if self.automations is None:
             return "error: scheduling is not available here"
-        if not isinstance(name, str) or not name.strip():
-            return "error: name must be a non-empty string"
+        try:
+            jobs = self._jobs()
+        except OpencodeError as e:
+            return f"error: {e}"
+        mine = [j for j in jobs if self._creator(j) == self.owner_id]
+        incoming = [j for j in jobs if j["to"] == self.owner_id and j["by"] and j["by"] != self.owner_id]
+        out = "Your jobs:\n" + ("\n".join(map(self._describe_job, mine)) or "(none)")
+        if incoming:
+            out += "\nSet for you by another owner (read-only):\n" + "\n".join(
+                self._describe_job(j, f"set by {j['by']}") for j in incoming)
+        return out
+
+    def set_schedule(self, name=None, cron=None, at=None, prompt=None, to=None) -> str:
+        if self.automations is None:
+            return "error: scheduling is not available here"
+        if not isinstance(name, str) or not name.strip() or len(name.strip()) > LIMITS["job_name"] \
+                or not name.strip().isprintable():
+            return f"error: name: 1-{LIMITS['job_name']} characters, no control characters"
         name = name.strip()
+        for k, v in (("cron", cron), ("at", at), ("prompt", prompt)):
+            if v is not None and (not isinstance(v, str) or not v.strip()):
+                return f"error: {k} must be a non-empty string"
+        if cron is not None and at is not None:
+            return "error: give cron (repeating) or at (once), not both"
+        if prompt is not None and len(prompt) > LIMITS["job_prompt"]:
+            return f"error: prompt too long (max {LIMITS['job_prompt']} characters)"
+        if cron is not None:
+            cron = " ".join(cron.split())
+            if len(cron.split()) != 5 or not MINUTES_RE.fullmatch(cron.split()[0]):
+                return ("error: cron is 5 fields, and the minute must be fixed numbers (e.g. 0 or 0,30): "
+                        f"at most {LIMITS['job_fires_per_day']} runs a day")
         if to is not None:
             if not isinstance(to, str):
                 return "error: to must be an owner id"
@@ -574,52 +603,57 @@ class Toolbox:
                 return "error: only the admin can schedule jobs for other owners"
             elif to and to not in self.other_owners:
                 return f"error: unknown owner {clean(to)!r}; owners: {', '.join(self.other_owners)}"
-        if any(j["name"] == name for j in self.fixed_jobs()):
-            return f"error: {name!r} is a job the owner set in config (read-only); use another name"
-        with JOBS_LOCK:
+        with JOBS_LOCK:     # list, then delete + create: two turns must not race on the same name
             try:
-                jobs = load_agent_jobs(self.jobs_file)
-            except ValueError as e:
-                return f"error: your schedules file can't be read ({e}); the owner has to fix or delete it"
-            old = next((j for j in jobs if j["name"] == name), None)
-            if old is None and len(jobs) >= LIMITS["jobs"]:
-                return f"error: at most {LIMITS['jobs']} jobs; remove one first"
-            if old is None and (cron is None or prompt is None):
-                return "error: a new job needs cron and prompt"
-            raw = {k: old[k] for k in JOB_KEYS} if old else {}
-            raw.update({k: v for k, v in (("name", name), ("cron", cron), ("prompt", prompt),
-                                          ("probability", probability), ("once", once), ("to", to))
-                        if v is not None})
-            try:
-                job = parse_job(raw, agent_job=True)
-            except ValueError as e:
+                mine = [j for j in self._jobs() if self._creator(j) == self.owner_id]
+                old = next((j for j in mine if j["name"] == name), None)
+                if old is None and len(mine) >= LIMITS["jobs"]:
+                    return f"error: at most {LIMITS['jobs']} jobs; remove one first"
+                if old is None and (prompt is None or (cron is None and at is None)):
+                    return "error: a new job needs a prompt, and cron or at"
+                if cron is not None:
+                    trigger = {"type": "cron", "cron": cron}
+                elif at is not None:
+                    trigger = {"type": "at", "at": at.strip()}
+                else:
+                    trigger = {k: v for k, v in old["info"]["trigger"].items() if k in ("type", "cron", "at")}
+                prompt = prompt if prompt is not None else old["prompt"]
+                to = to if to is not None else (old["to"] if old and old["by"] else "")
+                target = to or self.owner_id
+                body = {"name": f"{self.owner_id}/{name}", "sessionID": self.session_id(),
+                        "directory": str(self.state.resolve()), "trigger": trigger,
+                        "action": {"type": "shell", "command": job_command(
+                            self.root, target, self.owner_id if target != self.owner_id else "", name, prompt)}}
+                made = self.automations("POST", AUTOMATIONS, json=body)   # first: a refused change keeps the old
+                if old:
+                    self.automations("DELETE", f"{AUTOMATIONS}/{old['id']}")
+            except OpencodeError as e:
                 return f"error: {e}"
-            nxt = self._next(job)
-            if nxt is None:
-                return "error: this cron doesn't match any time in the next year"
-            atomic_write(self.jobs_file, dump_jobs([job if j["name"] == name else j for j in jobs]
-                                                   if old else jobs + [job]))
-        chance = f" (if the {job['probability']:g} probability allows)" if job["probability"] < 1 else ""
-        who = f" for {job['to']}" if job["to"] else ""
-        return f"{'updated' if old else 'scheduled'} {name!r}{who}: next run {nxt:%Y-%m-%d %H:%M}{chance}"
+        due = made.get("nextDueAt") if isinstance(made, dict) else None
+        when = f"next run {dt.datetime.fromtimestamp(due / 1000):%Y-%m-%d %H:%M}" if isinstance(due, int) \
+            else "it won't run (check the time)"
+        who = f" for {target}" if target != self.owner_id else ""
+        return f"{'updated' if old else 'scheduled'} {name!r}{who}: {when}"
 
     def remove_schedule(self, name=None) -> str:
-        if self.jobs_file is None:
+        if self.automations is None:
             return "error: scheduling is not available here"
         if not isinstance(name, str) or not name.strip():
             return "error: name must be a non-empty string"
-        if any(j["name"] == name.strip() for j in self.fixed_jobs()):
-            return f"error: {name.strip()!r} was set by the owner in config; only they can remove it"
+        name = name.strip()
         try:
-            removed = remove_agent_job(self.jobs_file, name.strip())
-        except ValueError as e:
-            return f"error: your schedules file can't be read ({e}); the owner has to fix or delete it"
-        if removed:
-            return "removed"
-        creator = next((c for c, j in self.incoming_jobs() if j["name"] == name.strip()), None)
-        if creator:
-            return f"error: {name.strip()!r} was set for you by {creator}; only they can change or remove it"
-        return f"error: no job named {name.strip()!r}"
+            with JOBS_LOCK:
+                jobs = [j for j in self._jobs() if j["name"] == name]
+                mine = next((j for j in jobs if self._creator(j) == self.owner_id), None)
+                if mine:
+                    self.automations("DELETE", f"{AUTOMATIONS}/{mine['id']}")
+                    return "removed"
+        except OpencodeError as e:
+            return f"error: {e}"
+        theirs = next((j for j in jobs if j["to"] == self.owner_id and j["by"]), None)
+        if theirs:
+            return f"error: {name!r} was set for you by {theirs['by']}; only they can change or remove it"
+        return f"error: no job named {name!r}"
 
     def log_history(self, who: str, text: str):
         """Append one line to this conversation's history.jsonl: the record the model reads back."""
@@ -729,12 +763,10 @@ set_schedule creates or changes a job in this chat; remove_schedule and list_sch
 fires you get its prompt as a [scheduled: NAME] message and your reply goes to this owner, so write the prompt as
 an instruction to yourself with everything you will need (e.g. "Remind the owner to call the dentist about the
 crown"). Schedule only when the owner asks or agrees.
-- cron: "minute hour day month weekday", in local time (the time on the owner's messages). "?" as the minute or
-  the hour means a random one, new every day: "? 8 * * *" = once a day between 8:00 and 8:59.
-- once: true runs at the next match, then deletes the job. For a one-time reminder give the day and month,
-  e.g. "30 14 3 12 *".
-- probability: the chance (above 0, up to 1) that it runs at each match, for occasional, spontaneous messages.
-- At most 20 jobs, none more often than every 15 minutes. Jobs the owner set in config are read-only.
+- cron: "minute hour day month weekday", in local time (the time on the owner's messages), for a job that
+  repeats. The minute must be fixed numbers ("0", "0,30"): at most 4 runs an hour.
+- at: instead of cron, for a job that runs once: a local time like "2026-10-27T09:00", or "in 20 minutes".
+- At most 20 jobs. Changing a job: give its name and only the fields that change.
 - Tell the owner when it will run (set_schedule returns the next run), unless it is meant as a surprise.
 """
 
@@ -779,10 +811,10 @@ class Agent:
         if self.owner_md and self.owner_md.is_file() and not self.owner_md.is_symlink():
             parts.append(self.owner_md.read_text(encoding="utf-8", errors="replace").strip())
         parts.append(RUNTIME)   # no clock here: each message carries its time, so the prompt stays cacheable
-        parts.append(SCHEDULE_RUNTIME if self.toolbox.jobs_file else NO_SCHEDULE_RUNTIME)
-        if self.toolbox.jobs_file and self.toolbox.other_owners:
+        parts.append(SCHEDULE_RUNTIME if self.toolbox.automations else NO_SCHEDULE_RUNTIME)
+        if self.toolbox.automations and self.toolbox.other_owners:
             parts.append(SCHEDULE_TO_RUNTIME.format(owners=", ".join(self.toolbox.other_owners)))
-        if self.toolbox.jobs_file and self.toolbox.find_group:
+        if self.toolbox.automations and self.toolbox.find_group:
             parts.append(SCHEDULE_GROUP_RUNTIME)
         if self.group_note:
             parts.append(self.group_note)
@@ -931,9 +963,14 @@ def opencode_cli(cfg: dict) -> str | None:
     return found
 
 
-def session_rules(tools: list[str]) -> list:
-    """A session's permissions: the bridge tools this conversation can't use are denied; the rest is opencode's."""
-    return [{"action": t, "resource": "*", "effect": "deny"} for t in Toolbox.TABLE if t not in tools]
+def session_rules(tools: list[str], root: Path = ROOT) -> list:
+    """A session's permissions: the bridge tools this conversation can't use are denied; the rest is opencode's.
+    opencode's own automation tools are denied too (they reach every conversation's jobs and sessions: jobs go
+    through set_schedule), and the job command (job_prefix) may run unasked, so the jobs set_schedule makes
+    are accepted."""
+    return [{"action": t, "resource": "*", "effect": "deny"} for t in sorted(Toolbox.TABLE) if t not in tools] + [
+        {"action": "automation*", "resource": "*", "effect": "deny"},
+        {"action": "shell", "resource": shlex.join(job_prefix(root)) + " *", "effect": "allow"}]
 
 
 def plugin_tools() -> list:
@@ -944,14 +981,18 @@ def plugin_tools() -> list:
 
 class Bridge:
     """The opencode plugin's only way in (state/bridge.sock, with a token only opencode is given): run a
-    tool of the conversation whose turn is running, or get its system prompt. Any other request, session or
-    tool is refused. Tools run here, in the bridge, with the toolbox's checks."""
+    tool of the session's conversation, or get its system prompt. The session is the one whose turn is
+    running, else the conversation it belongs to (a client attached to the API, e.g. the web UI, typing in
+    that session), else the admin's. Any other request or tool is refused. Tools run here, in the bridge,
+    with the toolbox's checks."""
 
     OPS = ("tool", "context")
 
     def __init__(self, token: str):
         self.token = token
         self.agent: Agent | None = None     # the conversation in a turn (set by Opencode)
+        self.sessions: dict[str, Agent] = {}    # opencode session id -> the conversation it belongs to
+        self.default: Agent | None = None       # the admin's: what a session of no conversation gets
         self.lock = threading.Lock()        # one tool at a time, like the old loop
 
     def handle(self, raw: bytes) -> dict:
@@ -965,9 +1006,13 @@ class Bridge:
         if not isinstance(token, str) or not secrets.compare_digest(token.encode(), self.token.encode()):
             log.warning("bridge: request with a wrong token refused")
             return {"ok": False, "error": "wrong token"}
-        a = self.agent
-        if a is None or not isinstance(req.get("session"), str) or req["session"] != a.session.oc:
-            return {"ok": False, "error": "no turn is running in this session"}
+        sid = req.get("session")
+        if not isinstance(sid, str):
+            return {"ok": False, "error": "session must be a string"}
+        a = self.agent if self.agent is not None and self.agent.session.oc == sid else None
+        a = a or self.sessions.get(sid) or self.default
+        if a is None:
+            return {"ok": False, "error": "no conversation for this session"}
         if req["op"] == "context":
             prompt = a.system_prompt()
             a.log_prompt(prompt)
@@ -981,8 +1026,9 @@ class Bridge:
 
 class Opencode:
     """`opencode serve` for one agent: the model loop, its sessions and their compaction.
-    It listens on 127.0.0.1 with a random password only this process knows: its API can run shells and read files,
-    so the password never goes to a tool, a log or the plugin. Its HOME is state/opencode/ (data, logs):
+    It listens on 127.0.0.1 with a random password: its API can run shells and read files, so the password goes to
+    no tool and no plugin, only to agent.log, where the owner can read it to attach a client. Its HOME is
+    state/opencode/ (data, logs):
     none of the user's own opencode setup applies. It gets the chat provider's API key and nothing else secret."""
 
     def __init__(self, cfg: dict, home: Path, bridge_sock: Path, token: str):
@@ -1011,13 +1057,14 @@ class Opencode:
         self.transcript = ""                # what the transcribe tool said this turn ("" = it did not run)
 
     def start(self):
-        """Start `opencode serve --stdio --port 0`: opencode picks the port and reports the URL on its first
-        stdout line, and the bridge holds its stdin open (closing it, or dying, stops opencode)."""
+        """Start `opencode serve --stdio --port N`: with `[opencode].port` (default 0) opencode listens on that
+        port, or any free one. It reports the URL on its first stdout line, and the bridge holds its stdin
+        open (closing it, or dying, stops opencode)."""
         self.home.mkdir(mode=0o700, parents=True, exist_ok=True)
         work = self.home / "work"              # opencode's project directory: empty, it has no file tools
         work.mkdir(mode=0o700, exist_ok=True)
         self.proc = subprocess.Popen([opencode_cli(self.cfg) or "opencode", "serve", "--stdio",
-                                      "--hostname", "127.0.0.1", "--port", "0"],
+                                      "--hostname", "127.0.0.1", "--port", str(self.cfg["opencode"]["port"])],
                                      cwd=work, env=self.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=subprocess.STDOUT, preexec_fn=_die_with_parent)
         try:
@@ -1036,7 +1083,8 @@ class Opencode:
                 raise RuntimeError(f"opencode exited with {self.proc.returncode} (see {self.home / 'opencode.log'})")
             try:
                 self.call("GET", "/api/info", timeout=5)
-                log.info("opencode started (pid %d, %s)", self.proc.pid, url)
+                log.info("opencode started (pid %d): %s, basic auth user opencode password %s",
+                         self.proc.pid, url, self.password)
                 return
             except (httpx.HTTPError, OpencodeError):
                 time.sleep(0.5)
@@ -1089,7 +1137,7 @@ class Opencode:
     def session(self, agent: Agent) -> str:
         """The conversation's opencode session, created if it has none (or opencode lost it), allowed exactly the
         conversation's tools."""
-        s, rules = agent.session, session_rules(agent.tool_names())
+        s, rules = agent.session, session_rules(agent.tool_names(), agent.toolbox.root)
         if s.oc and self.rules.get(s.oc) != rules:
             try:
                 self.call("PATCH", f"/api/session/{s.oc}", json={"permissions": rules})
@@ -1118,9 +1166,20 @@ class Opencode:
         self.ensure()
         sid = self.session(agent)
         self.bridge.agent = agent
+        self.bridge.sessions[sid] = agent
+        body = {"text": text, **({"files": list(files)} if files else {})}
         try:
-            sent = self.call("POST", f"/api/session/{sid}/prompt",
-                             json={"text": text, **({"files": list(files)} if files else {})})
+            try:
+                sent = self.call("POST", f"/api/session/{sid}/prompt", json=body)
+            except OpencodeError as e:
+                # the conversation folder moved (the agent's ROOT was renamed or moved): opencode keeps the
+                # session bound to its old, now missing, directory and refuses every turn
+                if e.status != 404 or "LocationNotFoundError" not in str(e):
+                    raise
+                log.warning("opencode lost session %s's directory; starting a new one", sid)
+                agent.session.oc = ""
+                sid = self.session(agent)
+                sent = self.call("POST", f"/api/session/{sid}/prompt", json=body)
             sent_id = sent.get("id", "") if isinstance(sent, dict) else ""
             self.wait(sid)
             msgs = self.call("GET", f"/api/session/{sid}/message", params={"order": "desc", "limit": "100"})
@@ -2034,231 +2093,40 @@ class GroupGuard:
         return True
 
 
-# ---------------------------------------------------------------- scheduler (cron)
+# ---------------------------------------------------------------- scheduled jobs (opencode automations)
 
-CRON_RANGES = [(0, 59), (0, 23), (1, 31), (1, 12), (0, 7)]
+AUTOMATIONS = "/api/experimental/automation"
+MINUTES_RE = re.compile(r"\d{1,2}(,\d{1,2}){0,3}")   # fixed minutes, at most 4 an hour: <= 96 runs a day
+JOBS_LOCK = threading.Lock()   # set/remove list, then change: two turns must not race on the same job
 
 
-def parse_cron(expr: str) -> list[set[int] | None]:
-    """One set of values per field; None for "?" (minute or hour only): a random value, new each day."""
-    fields = expr.split() if isinstance(expr, str) else []
-    if len(fields) != 5:
-        raise ValueError("cron needs 5 fields: minute hour day-of-month month day-of-week")
-    out = []
-    for i, (field, (lo, hi)) in enumerate(zip(fields, CRON_RANGES)):
-        if "?" in field:
-            if field != "?" or i > 1:
-                raise ValueError('"?" (a random value) must stand alone in the minute or hour field')
-            out.append(None)
-            continue
-        values = set()
-        for item in field.split(","):
-            rng, _, step = item.partition("/")
-            step = int(step) if step else 1
-            if rng == "*":
-                a, b = lo, hi
-            elif "-" in rng:
-                a, b = (int(x) for x in rng.split("-", 1))
-            else:
-                a = int(rng)
-                b = hi if step > 1 or "/" in item else a     # "5/15" = 5-59/15, as in standard cron
-            if not (lo <= a <= b <= hi) or step < 1:
-                raise ValueError(f"cron field {field!r} out of range {lo}-{hi}")
-            values.update(range(a, b + 1, step))
-        out.append(values)
-    if 7 in out[4]:
-        out[4].add(0)
+def job_prefix(root: Path) -> list[str]:
+    """The fixed start of every job's shell command: this Python, this agent.py, this agent's folder. A session
+    may run exactly this without asking (see session_rules), which is what lets opencode accept the job."""
+    return [sys.executable, str(ROOT / "agent.py"), "-C", str(root.resolve()), "job"]
+
+
+def job_command(root: Path, to: str, by: str, name: str, prompt: str) -> str:
+    """The shell command an opencode automation runs: `agent.py job` hands the prompt to the running agent."""
+    return shlex.join(job_prefix(root) + ["--to", to] + (["--by", by] if by else []) + ["--", name, prompt])
+
+
+def parse_job_command(root: Path, cmd: str) -> dict | None:
+    """{to, by, name, prompt} of a command job_command made for this agent's folder; None for anything else."""
+    try:
+        args = shlex.split(cmd)
+    except ValueError:
+        return None
+    pre = job_prefix(root)
+    if args[:len(pre)] != pre:
+        return None
+    rest, out = args[len(pre):], {"by": ""}
+    while len(rest) >= 2 and rest[0] in ("--to", "--by"):
+        out[rest[0][2:]], rest = rest[1], rest[2:]
+    if len(rest) != 3 or rest[0] != "--" or not out.get("to"):
+        return None
+    out["name"], out["prompt"] = rest[1], rest[2]
     return out
-
-
-def _resolve(spec: list, day: dt.date, seed: str) -> list[set[int]]:
-    """Replace "?" fields with that day's random value: fixed for the whole day (the scheduler re-reads its jobs
-    every minute), different every day, and unpredictable without the seed's secret salt."""
-    return [s if s is not None else {random.Random(f"{seed}|{i}|{day.isoformat()}").randint(*CRON_RANGES[i])}
-            for i, s in enumerate(spec)]
-
-
-def _day_ok(spec: list, day: dt.date, expr: str) -> bool:
-    _, _, dom, month, dow = spec
-    dom_star, dow_star = expr.split()[2] == "*", expr.split()[4] == "*"
-    weekday = (day.weekday() + 1) % 7
-    ok = (day.day in dom) if dow_star else (weekday in dow) if dom_star else (day.day in dom or weekday in dow)
-    return ok and day.month in month
-
-
-def cron_matches(spec: list, t: dt.datetime, expr: str, seed: str = "") -> bool:
-    spec = _resolve(spec, t.date(), seed)
-    return t.minute in spec[0] and t.hour in spec[1] and _day_ok(spec, t.date(), expr)
-
-
-def next_run(spec: list, expr: str, seed: str, now: dt.datetime) -> dt.datetime | None:
-    """The first minute after `now` the job matches, within a year (None = never). Checks days first, so even a
-    yearly job costs at most ~370 day checks."""
-    now = now.replace(second=0, microsecond=0)
-    for d in range(367):
-        day = now.date() + dt.timedelta(days=d)
-        r = _resolve(spec, day, seed)
-        if _day_ok(r, day, expr):
-            for h in sorted(r[1]):
-                for m in sorted(r[0]):
-                    t = dt.datetime.combine(day, dt.time(h, m))
-                    if t > now:
-                        return t
-    return None
-
-
-def fires_per_day(spec: list) -> int:
-    return (len(spec[0]) if spec[0] is not None else 1) * (len(spec[1]) if spec[1] is not None else 1)
-
-
-JOB_KEYS = ("name", "cron", "prompt", "probability", "once", "to")
-JOBS_LOCK = threading.Lock()   # agent schedule files: the turn (set/remove) and the scheduler (once) both write
-
-
-def parse_job(j, agent_job: bool = False) -> dict:
-    """One validated [[job]] table: name, cron, prompt and probability (0 < p <= 1, default 1). Jobs the agent
-    made (agent_job) also have `once`, and limits on prompt size and frequency; the owner's own aren't limited."""
-    if not isinstance(j, dict):
-        raise ValueError("a job must be a table")
-    name, cron, prompt = j.get("name"), j.get("cron"), j.get("prompt")
-    if not all(isinstance(x, str) and x.strip() for x in (name, cron, prompt)):
-        raise ValueError("name, cron and prompt must be non-empty strings")
-    name = name.strip()
-    if len(name) > LIMITS["job_name"] or not name.isprintable():
-        raise ValueError(f"name: at most {LIMITS['job_name']} characters, no control characters")
-    for x in (name, cron, prompt):
-        try:
-            x.encode("utf-8")
-        except UnicodeEncodeError:
-            raise ValueError("invalid characters (lone surrogates)") from None
-    spec = parse_cron(cron)
-    p = j.get("probability", 1)
-    if isinstance(p, bool) or not isinstance(p, (int, float)) or not 0 < p <= 1:
-        raise ValueError("probability must be a number greater than 0 and at most 1")
-    job = {"name": name, "cron": " ".join(cron.split()), "spec": spec, "prompt": prompt, "probability": float(p)}
-    if agent_job:
-        once = j.get("once", False)
-        if not isinstance(once, bool):
-            raise ValueError("once must be true or false")
-        if len(prompt) > LIMITS["job_prompt"]:
-            raise ValueError(f"prompt too long (max {LIMITS['job_prompt']} characters)")
-        if fires_per_day(spec) > LIMITS["job_fires_per_day"]:
-            raise ValueError(f"runs too often: at most {LIMITS['job_fires_per_day']} times a day (every 15 minutes)")
-        to = j.get("to", "")
-        if not isinstance(to, str) or (to and not valid_to(to)):
-            raise ValueError('to must be an owner id or "group:NAME"')
-        job.update(once=once, to=to)      # to: who it runs for; "" = the owner whose file it is in
-    return job
-
-
-def _job_tables(path: Path) -> list:
-    """The jobs of a schedules file ([] if it doesn't exist): [[job]] tables with `name`, or [job.NAME] tables
-    (named by their key). ValueError if it can't be read."""
-    if not path.exists():
-        return []
-    try:
-        raw = tomllib.loads(path.read_text(encoding="utf-8")).get("job", [])
-    except (tomllib.TOMLDecodeError, UnicodeDecodeError, OSError) as e:
-        raise ValueError(str(e)) from None
-    if isinstance(raw, dict):
-        for name, t in raw.items():
-            if not isinstance(t, dict):
-                raise ValueError(f"job.{name} must be a table ([job.NAME])")
-            if "name" in t:
-                raise ValueError(f"job.{name}: the name is the table key, don't also set name")
-        return [{"name": name, **t} for name, t in raw.items()]
-    if not isinstance(raw, list):
-        raise ValueError("job must be [job.NAME] tables or an array of tables ([[job]])")
-    return raw
-
-
-def load_agent_jobs(path: Path) -> list[dict]:
-    """The jobs the agent scheduled in one conversation (<state>/schedules.toml). Invalid jobs are logged and
-    skipped; an unreadable file raises ValueError, so nobody overwrites it."""
-    jobs, seen = [], set()
-    for j in _job_tables(path):
-        try:
-            job = parse_job(j, agent_job=True)
-            if job["name"] in seen:
-                raise ValueError("names must be unique")
-        except ValueError as e:
-            log.error("%s: skipping invalid job: %s", path, clean(e))
-            continue
-        jobs.append(job)
-        seen.add(job["name"])
-    return jobs[:LIMITS["jobs"]]
-
-
-def _toml_value(v) -> str:
-    # JSON escapes are valid TOML basic-string escapes; TOML also wants DEL escaped (JSON leaves it raw)
-    return json.dumps(v, ensure_ascii=False).replace("\x7f", "\\u007f")
-
-
-def dump_jobs(jobs: list[dict]) -> str:
-    out = ["# Jobs the agent scheduled in this conversation (set_schedule); same format as\n"
-           "# config/schedules.toml, plus once = run once, then delete; to = runs for that owner.\n"]
-    for j in jobs:
-        out.append("[[job]]\n" + "".join(f"{k} = {_toml_value(j[k])}\n" for k in JOB_KEYS if j.get(k) != ""))
-    return "\n".join(out)
-
-
-def remove_agent_job(path: Path, name: str) -> bool:
-    with JOBS_LOCK:
-        jobs = load_agent_jobs(path)
-        kept = [j for j in jobs if j["name"] != name]
-        if len(kept) == len(jobs):
-            return False
-        atomic_write(path, dump_jobs(kept))
-        return True
-
-
-def schedule_salt(path: Path) -> str:
-    """A random secret per agent that seeds the "?" times (state/schedule.salt)."""
-    try:
-        salt = path.read_text(encoding="ascii").strip()
-    except (OSError, UnicodeDecodeError):
-        salt = ""
-    if not re.fullmatch(r"[0-9a-f]{32}", salt):
-        salt = secrets.token_hex(16)
-        atomic_write(path, salt + "\n")
-        os.chmod(path, 0o600)
-    return salt
-
-
-def load_jobs(conf: Path, owners: dict | None = None, strict: bool = False) -> list[dict]:
-    """Valid jobs of schedules.toml; invalid ones are logged and skipped (strict: raise ConfigError instead).
-    With several owners every job must say `to`; with one, `to` is optional and must be that owner."""
-    try:
-        raw = _job_tables(conf / "schedules.toml")
-    except ValueError as e:
-        if strict:
-            raise ConfigError(f"schedules.toml: {e}") from None
-        log.error("schedules.toml: %s", e)
-        return []
-    ids = list(owners or {})
-    jobs, seen = [], set()
-    for j in raw:
-        try:
-            job = parse_job(j)
-            if job["name"] in seen:
-                raise ValueError("names must be unique")
-            to = j.get("to", "")
-            if not isinstance(to, str) or (to and not valid_to(to)):
-                raise ValueError('to must be an owner id or "group:NAME"')
-            if owners is not None and group_target(to) is None:   # a group is resolved when the job runs
-                if not to and len(ids) > 1:
-                    raise ValueError(f"say who it is for: to = one of {', '.join(ids)}")
-                if to and to not in ids:
-                    raise ValueError(f"to = {to!r} is not an owner ({', '.join(ids)})")
-                to = to or ids[0]
-            jobs.append({**job, "to": to})
-            seen.add(job["name"])
-        except (TypeError, ValueError) as e:
-            jname = j.get("name") if isinstance(j, dict) else j
-            if strict:
-                raise ConfigError(f"schedules.toml: invalid job {clean(str(jname))!r}: {e}") from None
-            log.error("skipping invalid job %r: %s", jname, e)
-    return jobs
 
 
 # ---------------------------------------------------------------- avatar
@@ -2329,55 +2197,14 @@ def cleanup_files(files_dir: Path, keep_days: int, today: dt.date | None = None)
     return removed
 
 
-def run_due_jobs(q: queue.Queue, t: dt.datetime, conf: Path, owners: dict | None = None,
-                 job_files: dict | None = None, salt: str = "", admin: str = ""):
-    """Queue the jobs due at minute t: the owner's (config) and each owner's agent-made ones, each with its
-    probability. A `once` job is deleted after it fires (not when the dice skip it)."""
-    due = [(job, job["to"], None) for job in load_jobs(conf, owners)]
-    for oid, path in (job_files or {}).items():
-        try:
-            due += [(job, oid, path) for job in load_agent_jobs(path)]
-        except ValueError as e:
-            log.error("%s: unreadable, its jobs don't run: %s", path, clean(e))
-    for job, oid, path in due:
-        if not cron_matches(job["spec"], t, job["cron"], f"{salt}|{oid}|{job['name']}"):
-            continue
-        to = job.get("to") or oid           # an agent job the admin set for another owner (or a group) runs there
-        if path is not None and to != oid and (oid != admin or (to not in (owners or {})
-                                                                 and group_target(to) is None)):
-            log.error("schedule %s: %s can't run jobs for %s (not the admin, or not an owner); skipped",
-                      clean(job["name"]), oid, clean(to))
-            continue
-        if random.random() >= job["probability"]:
-            log.info("schedule skipped (probability %g): %s", job["probability"], clean(job["name"]))
-            continue
-        log.info("schedule fired: %s", clean(job["name"]))
-        q.put({"kind": "schedule", "name": job["name"], "text": job["prompt"], "owner": to,
-               **({"by": oid} if path is not None and to != oid else {})})
-        if job.get("once") and path is not None:
-            try:
-                remove_agent_job(path, job["name"])
-            except (OSError, ValueError) as e:
-                log.error("couldn't delete one-off job %s: %s", clean(job["name"]), clean(e))
-
-
-def scheduler(q: queue.Queue, conf: Path, hourly=None, owners: dict | None = None, job_files: dict | None = None,
-              salt: str = "", admin: str = ""):
-    last = None
+def hourly(cleanup):
+    """Run cleanup() at the top of every hour (scheduled jobs are opencode's: see job_command)."""
     while True:
-        t = dt.datetime.now().replace(second=0, microsecond=0)
-        if t != last:
-            last = t
-            if hourly and t.minute == 0:
-                try:
-                    hourly()
-                except Exception as e:
-                    log.error("hourly cleanup failed: %s", clean(e))
-            try:
-                run_due_jobs(q, t, conf, owners, job_files, salt, admin)
-            except Exception as e:
-                log.error("scheduler: %s", clean(e))
-        time.sleep(60 - dt.datetime.now().second + 0.5)
+        time.sleep(3600 - time.time() % 3600 + 1)
+        try:
+            cleanup()
+        except Exception as e:
+            log.error("hourly cleanup failed: %s", clean(e))
 
 
 # ---------------------------------------------------------------- local control socket
@@ -2416,7 +2243,21 @@ def op_prompt(req, q):
     return done.get(timeout=900)
 
 
-OPS = {"send": op_send, "prompt": op_prompt}
+def op_job(req, q):
+    """A scheduled job firing (opencode runs `agent.py job`, see job_command): queued as a [scheduled] turn in
+    the conversation of `to`; `by` = the admin who set it for someone else. Doesn't wait for the turn."""
+    text, to = _text_arg(req), _to_arg(req)
+    name, by = req.get("name"), req.get("by", "")
+    if text is None or not to or not isinstance(name, str) or not name.strip() \
+            or len(name) > LIMITS["job_name"] or not name.isprintable() \
+            or not isinstance(by, str) or (by and not KEY_RE.match(by)):
+        return {"ok": False, "error": "a job needs a name, a text and to (an owner id or \"group:NAME\")"}
+    q.put({"kind": "schedule", "name": name.strip(), "text": text, "owner": to, **({"by": by} if by else {})})
+    log.info("schedule fired: %s", clean(name))
+    return {"ok": True}
+
+
+OPS = {"send": op_send, "prompt": op_prompt, "job": op_job}
 
 
 def handle_request(raw: bytes, q: queue.Queue) -> dict:
@@ -2492,7 +2333,7 @@ def unix_server(sock_path: Path, handle, name: str, limit: int = LIMITS["request
     threading.Thread(target=loop, daemon=True, name=name).start()
 
 
-def client(paths: Paths, op: str, text: str, to: str = "") -> int:
+def client(paths: Paths, op: str, text: str, to: str = "", **extra) -> int:
     if text == "-":
         text = sys.stdin.read()
     s = socket.socket(socket.AF_UNIX)
@@ -2501,7 +2342,7 @@ def client(paths: Paths, op: str, text: str, to: str = "") -> int:
     except (FileNotFoundError, ConnectionRefusedError, NotADirectoryError):
         print(f"agent {paths.name} is not running (start it with: agent.py -C {paths.root} run)", file=sys.stderr)
         return 2
-    s.sendall(json.dumps({"op": op, "text": text, **({"to": to} if to else {})}).encode())
+    s.sendall(json.dumps({"op": op, "text": text, **({"to": to} if to else {}), **extra}).encode())
     s.shutdown(socket.SHUT_WR)
     data = b""
     while chunk := s.recv(65536):
@@ -2539,6 +2380,12 @@ def run(paths: Paths, cfg: dict):
         agents[oid] = Agent(cfg, Session(odir / "session.json"), toolbox, paths.conf, oc)
         agents[oid].owner_md = paths.conf / "owners" / f"{oid}.md"
         agents[oid].label = f"owner {oid}"
+    # a client typing in one of these sessions (the web UI behind the published port) gets that owner's chat;
+    # a session of no conversation gets the admin's, and a group's is registered by its first turn
+    for a in agents.values():
+        if a.session.oc:
+            oc.bridge.sessions[a.session.oc] = a
+    oc.bridge.default = agents[default]
     q: queue.Queue = queue.Queue()
 
     def cleanup():
@@ -2619,33 +2466,14 @@ def run(paths: Paths, cfg: dict):
             a.relay_note = ", ".join(o for o in agents if o != oid)
         if stories_on:
             a.toolbox.story_poster = my_story
-    salt = schedule_salt(state / "schedule.salt")
-    job_files = {}
     for oid, a in agents.items():       # private chats only: groups get no schedule tools
-        job_files[oid] = a.toolbox.jobs_file = a.toolbox.state / "schedules.toml"
-
-    def incoming(me: str):
-        """Jobs other owners (the admin) scheduled for `me`: shown read-only in me's chat."""
-        out = []
-        for creator, path in job_files.items():
-            if creator != me:
-                try:
-                    out += [(creator, j) for j in load_agent_jobs(path) if j["to"] == me]
-                except ValueError:
-                    pass                    # unreadable: its owner sees the error in their own chat
-        return out
-
-    for oid, a in agents.items():
         tb = a.toolbox
-        tb.job_salt, tb.owner_id = salt, oid
-        tb.fixed_jobs = lambda oid=oid: [j for j in load_jobs(paths.conf, cfg["owners"])
-                                         if j["to"] == oid or (oid == default and group_target(j["to"]))]
-        tb.incoming_jobs = lambda oid=oid: incoming(oid)
+        tb.owner_id, tb.automations = oid, oc.call
+        tb.session_id = lambda a=a: oc.session(a)
         if oid == default and len(agents) > 1:
             tb.other_owners = [o for o in agents if o != oid]
     signal.start()
-    threading.Thread(target=scheduler, args=(q, paths.conf, cleanup, cfg["owners"], job_files, salt, default), daemon=True,
-                     name="scheduler").start()
+    threading.Thread(target=hourly, args=(cleanup,), daemon=True, name="cleanup").start()
     threading.Thread(target=avatar_watcher, args=(signal, paths.conf, state / "avatar.sha256", 30,
                                                   cfg["signal"]["name"], state / "profile_name"),
                      daemon=True, name="profile").start()
@@ -2794,7 +2622,7 @@ def route_to_group(item: dict, guard, groups_on: bool) -> str:
 
 def item_owner(item: dict, owners) -> tuple[str | None, str]:
     """(owner id, "") for a queued private item, or (None, why). No default: with several owners the item must
-    name its owner (schedules always do, from load_jobs; CLI messages need --to)."""
+    name its owner (jobs always do, with --to; CLI messages need --to too)."""
     ids = list(owners)
     oid = item.get("owner") or (ids[0] if len(ids) == 1 else "")
     if not oid:
@@ -3014,7 +2842,7 @@ def _handle(item: dict, agent: Agent, signal: Signal, more=None):
 # ---------------------------------------------------------------- check
 
 def check(root: Path = ROOT) -> dict:
-    """Validate one agent: code, config, schedules. Raise ConfigError with what is wrong."""
+    """Validate one agent: code and config. Raise ConfigError with what is wrong."""
     conf = Paths(root).conf
     cfg = load_config(conf)
     if not cfg["opencode"]["config_dir"].is_dir():
@@ -3024,9 +2852,9 @@ def check(root: Path = ROOT) -> dict:
         raise ConfigError(f"opencode not found: [opencode] cli = {cfg['opencode']['cli']!r} (see opencode.ai)")
     if not (PLUGIN_DIR / "package.json").is_file():
         raise ConfigError(f"the opencode plugin is missing: {PLUGIN_DIR}")
-    jobs = load_jobs(conf, cfg["owners"], strict=True)
-    if not cfg["groups"]["enabled"] and any(group_target(j["to"]) is not None for j in jobs):
-        raise ConfigError("schedules.toml: a job is for a group, but group chats are off ([groups] enabled = false)")
+    if (conf / "schedules.toml").exists():
+        raise ConfigError("config/schedules.toml is gone: jobs are opencode automations now. Ask the agent to "
+                          "schedule them (set_schedule), then delete the file (see AGENTS.md, Scheduled jobs)")
     return cfg
 
 
@@ -3076,7 +2904,7 @@ def main(argv=None) -> int:
     sub = p.add_subparsers(dest="cmd", required=True, metavar="COMMAND")
     sp = sub.add_parser("run", help="start the agent (one process, one agent)")
     sp.add_argument("-v", "--verbose", action="store_true", help="log prompts, LLM replies, tool calls")
-    sub.add_parser("check", help="validate the code, config and schedules")
+    sub.add_parser("check", help="validate the code and config")
     for cmd, desc in (("send", "send a Signal notification to an owner (needs the running agent; no LLM)"),
                       ("prompt", "run a turn in an owner's conversation (needs the running agent)")):
         sp = sub.add_parser(cmd, help=desc)
@@ -3084,6 +2912,11 @@ def main(argv=None) -> int:
                         help="owner id from config.toml ([owners.<id>]), required when the agent has several "
                              "owners; send/prompt: or group:NAME, a Signal group the agent is in")
         sp.add_argument("text", help="message text, or - to read stdin")
+    sp = sub.add_parser("job", help="run a scheduled job's prompt (opencode runs this when the job is due)")
+    sp.add_argument("--to", required=True, metavar="OWNER", help="owner id or group:NAME the job runs for")
+    sp.add_argument("--by", default="", metavar="ADMIN", help="the admin who set it for another owner or a group")
+    sp.add_argument("name", help="the job's name")
+    sp.add_argument("text", help="the job's prompt")
     a = p.parse_args(argv)
     paths = Paths(a.root)
     try:
@@ -3094,6 +2927,9 @@ def main(argv=None) -> int:
         cfg = load_config(paths.conf)
         if a.cmd in ("send", "prompt"):
             return client(paths, a.cmd, a.text, pick_owner(cfg, a.to, paths.name, groups=True))
+        if a.cmd == "job":
+            return client(paths, "job", a.text, pick_owner(cfg, a.to, paths.name, groups=True),
+                          name=a.name, **({"by": a.by} if a.by else {}))
         paths.make_state()
         setup_logging(paths.name, paths.state / "agent.log", a.verbose or cfg["agent"]["verbose"])
         run(paths, cfg)

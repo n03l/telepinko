@@ -24,12 +24,13 @@ in the repo, `/config/` and `/state/` are gitignored).
 ## Run
 ```
 ~/.venv/bin/python agent.py -C ~/telepinko/miss_pinko run [-v]        # the agent, in the foreground
-~/.venv/bin/python agent.py -C ~/telepinko/miss_pinko check           # validate code, config and schedules
+~/.venv/bin/python agent.py -C ~/telepinko/miss_pinko check           # validate code and config
 ~/.venv/bin/python agent.py -C ~/telepinko/miss_pinko send "foo bar"  # Signal notification to the owner, no LLM
 ~/.venv/bin/python agent.py -C ~/telepinko/mister_kenzo send --to bob "foo"   # several owners: --to is required
 ~/.venv/bin/python agent.py -C ~/telepinko/mister_kenzo prompt --to alice "q" # turn in that conversation
 ~/.venv/bin/python agent.py -C ~/telepinko/mister_kenzo prompt --to "group:Famiglia" "q"  # in a group
 echo text | ~/.venv/bin/python agent.py -C ~/telepinko/miss_pinko send -   # text from stdin
+~/.venv/bin/python agent.py -C ~/telepinko/mister_kenzo job --to carol [--by alice] -- NAME "prompt"  # a job firing
 ```
 - `-C ROOT` (or `--root ROOT`) names the agent's folder; it defaults to the current directory. There is no agent
   name and no `all`: one command, one agent.
@@ -42,6 +43,9 @@ echo text | ~/.venv/bin/python agent.py -C ~/telepinko/miss_pinko send -   # tex
 - `send` and `prompt` talk to the running agent over `state/agent.sock` (owner's uid only), because
   signal-cli holds the account lock while the agent runs. They wait for the current turn (`send` up to 2 min,
   `prompt` 15 min); on a timeout the request stays queued and still runs, so don't resend it.
+- `job` is what opencode runs when a scheduled job is due (see Scheduled jobs): it queues the prompt as a
+  `[scheduled: NAME]` turn in the conversation of `--to` (`--by`: the admin who set it for someone else) and
+  returns without waiting.
 - `-v` (or `[agent] verbose = true`): logs the system prompt (when it changes), each model step with its cost and
   tokens, replies, full tool calls and results, and Signal traffic. `agent.log` rotates at 10 MB (5 kept).
 - Owner commands over Signal: `/reset`, `/compact`, `/help`.
@@ -56,8 +60,7 @@ echo text | ~/.venv/bin/python agent.py -C ~/telepinko/miss_pinko send -   # tex
 **What takes effect without a restart:**
 - `config/*.md` (persona, `owners/<id>.md`): the bridge rebuilds the system prompt on every model call, so an
   edited persona applies at the next message.
-- Skills, plugins, schedules (`schedules.toml`) and the avatar: opencode, the scheduler and the avatar watcher read
-  them as they go.
+- Skills, plugins, scheduled jobs and the avatar: opencode and the avatar watcher read them as they go.
 - Not live: `config.toml` and `config/opencode/opencode.json` (model, permissions, providers) are read at startup —
   restart the process after changing them. A change to `agent.py` needs a restart too.
 
@@ -69,9 +72,11 @@ A real directory (not a symlink) containing `config.toml`:
     `max_chunk`, and `name` (its Signal profile name, set automatically).
   - `[owner]`: number and/or uuid (ACI): the only accepted sender. Or several owners (see below).
   - `[files]`: file retention.
-  - `[opencode]`: `cli`, the opencode executable (default `opencode` on the PATH, else `~/.opencode/bin`), and
+  - `[opencode]`: `cli`, the opencode executable (default `opencode` on the PATH, else `~/.opencode/bin`),
     `config_dir`, the agent's opencode config folder (default `config/opencode/`; e.g.
-    `"~/.config/opencode"` to use your own opencode setup).
+    `"~/.config/opencode"` to use your own opencode setup), and `port`, the loopback port opencode listens on
+    (default 0: any free one). A fixed port is what `pithos --publish` needs, since it relays each port to the
+    same number inside the sandbox.
   - `[groups]`: `enabled` (default false) and `names` (see Group chats).
   - `[stories]`: `enabled` (default false; see Stories).
   - Old keys fail `check` and say where things went: `[llm]`, `[tools]`, `[tool.*]`, `[agent] skills/tools`,
@@ -82,14 +87,8 @@ A real directory (not a symlink) containing `config.toml`:
   like. API keys come from the environment, as for the TUI. A change to `opencode.json` restarts the agent like
   `config.toml`; `check` only verifies the folder exists.
 - `*.md`: instructions, all concatenated into the system prompt (sorted by name), e.g. `SOUL.md`, `USER.md`.
-- `schedules.toml`: cron jobs (one `[job.NAME]` table each with `cron`, `prompt`; the older `[[job]]` + `name` form also works; and `to = "<owner id>"`, required with several owners, or `to = "group:NAME"`: see Group chats), re-read every minute; `check` rejects invalid jobs. A reply of `NOTHING` sends nothing.
-  `cron` is standard 5-field cron in local time (`minute hour day month weekday`, `*`, `a-b`, `a,b`, `*/n`,
-  `a/n`; weekday 0 or 7 = Sunday; day and weekday both set = either matches).
-  - `?` alone as the minute or hour = a random value, new every day and fixed for that day: `? 8 * * *` runs
-    once between 8:00 and 8:59. It's seeded by a secret salt (`state/schedule.salt`), the owner and the
-    job name, so a restart doesn't move it.
-  - `probability = 0.3` (optional, 0 < p ≤ 1, default 1): the chance the job runs at each match.
-  - See Scheduled jobs for the jobs the agent sets itself.
+- There is no `schedules.toml` any more: jobs are opencode automations that the agent sets when asked (see
+  Scheduled jobs). `check` fails while `config/schedules.toml` exists, so its jobs aren't silently dropped.
 - `avatar.jpg` / `avatar.png`: the Signal profile picture.
   - It is checked every 30 s while the agent runs, and uploaded when the newest one's content changes (the hash of the last upload is in `state/avatar.sha256`).
   - It must really be a JPEG/PNG, at most 5 MB, not a symlink.
@@ -104,7 +103,7 @@ A real directory (not a symlink) containing `config.toml`:
   and attachment downloads go only to the owner who is talking (signal-cli is never asked to message anyone else).
 - `config/owners/<id>.md` describes that owner and is added to the system prompt of their conversation
   only. Top-level `*.md` files (persona) go to everyone, so keep owner-specific facts out of them.
-- **Nothing goes to a default owner.** Schedules need `to`, and CLI `send`/`prompt` need `--to`. The admin
+- **Nothing goes to a default owner.** Jobs always name who they run for, and CLI `send`/`prompt` need `--to`. The admin
   only receives system notices: a config that failed its check at startup, and groups the agent left.
 - All owners can use every allowed skill and tool, and each log line names the owner.
 - **Scheduled jobs for others:** the admin can have the agent schedule jobs that run in another owner's chat
@@ -132,11 +131,10 @@ A real directory (not a symlink) containing `config.toml`:
 - **Separate state.** Each group has its own session and files in `state/groups/<hash>/`
   (`group.json` holds the group id). Nothing is shared with the owners' private chats. The system prompt says
   which owners are in the group; `owners/<id>.md` files are not included.
-- **Jobs and CLI messages for a group:** `to = "group:NAME"` in `schedules.toml`, `--to "group:NAME"` for
-  `send`/`prompt`, and (admin only) `set_schedule(..., to="group:NAME")`. NAME is the group's current Signal name
-  (case and accents ignored), looked up when the job runs among the trusted groups. A job whose group can't be
-  found (renamed, left, or two groups with that name) is logged and skipped; `check` rejects group jobs when
-  `[groups]` is off.
+- **Jobs and CLI messages for a group:** `--to "group:NAME"` for `send`/`prompt`, and (admin only)
+  `set_schedule(..., to="group:NAME")`. NAME is the group's current Signal name (case and accents ignored),
+  looked up when the job runs among the trusted groups. A job whose group can't be found (renamed, left, or two
+  groups with that name) is logged and skipped.
 
 **Stories** (`[stories] enabled = true`):
 - The LLM tool `post_story(path, about)` posts a JPEG/PNG from the conversation's `files/` (≤ 10 MB) as a
@@ -156,37 +154,47 @@ A real directory (not a symlink) containing `config.toml`:
   normal messages: see Reactions and quoted replies).
 
 ## Scheduled jobs
-In private chats the model can schedule its own jobs with the LLM tools `set_schedule(name, cron?, prompt?,
-probability?, once?)` (create, or change the fields given), `remove_schedule(name)` and `list_schedules()`.
-- They live in that conversation's state, as `state/schedules.toml` for the admin and
-  `state/owners/<id>/schedules.toml` for the others, and run in that owner's conversation. The format is
-  the same as `config/schedules.toml` (no `to`), plus `once = true`: deleted after it fires (not when the
-  dice skip it).
-- The owner's config jobs are listed as read-only: the model can't change or remove them, or reuse their names.
-- Limits for agent jobs: 20 per conversation, prompts ≤ 2000 characters, at most 96 runs a day (every 15
-  minutes), and the cron must match within a year. `set_schedule` returns the next run time.
-- An unreadable agent `schedules.toml` is never overwritten: the tools return an error, and its jobs don't run
-  until the owner fixes or deletes it. Invalid entries are logged and skipped.
+Jobs are **opencode automations** (opencode's experimental `/api/experimental/automation`): opencode stores
+them in its database, times them, and shows them in its UI. In private chats the model manages them with the
+bridge's LLM tools `set_schedule(name, cron? | at?, prompt?, to?)` (create, or change the fields given),
+`remove_schedule(name)` and `list_schedules()`; opencode's own `automation` tools are denied to every session,
+because they reach every conversation's jobs and sessions.
+- **How one fires.** Each job is an automation whose action is the fixed shell command
+  `<python> agent.py -C <root> job --to <who> [--by <admin>] -- <name> <prompt>` (arguments quoted with
+  `shlex`), attached to the conversation's opencode session and run in its folder. Sessions may run exactly that
+  command without asking (a `shell` allow rule for that prefix), which is what lets opencode accept the job.
+  `agent.py job` hands the prompt to the running agent over `state/agent.sock`, so it becomes a normal
+  `[scheduled: NAME]` turn: the reply goes to that owner or group, and `NOTHING` sends nothing.
+- `cron`: 5-field cron in local time, for a job that repeats. `at`: a local time (`2026-10-27T09:00`) or
+  `in 20 minutes`, for a job that runs once (opencode marks it done). opencode checks both and its errors go back
+  to the model.
+- Limits: 20 jobs per owner, prompts ≤ 2000 characters, and the minute field must be fixed numbers (at most 4),
+  so at most 96 runs a day. There are no random (`?`) times and no `probability`.
+- The bridge recognises its jobs by their command (this agent's folder); automations made another way (e.g. in
+  opencode's UI) are not listed or changed by the tools. The automation's name is `<creator>/<name>`.
+- A change is create-then-delete (opencode has no update): a change opencode refuses keeps the old job.
+- If opencode is unreachable, the tools return its error.
 - Not offered in group chats; there the prompt still says it can't promise reminders.
 - **Jobs for another owner** (several owners, admin only): `set_schedule(..., to="<owner id>")`, e.g. a daily
   puzzle for each kid, one job each.
-  - The job stays in the admin's file (`to = "carol"`), where the admin lists, changes and removes it.
+  - The admin lists, changes and removes it (it is theirs: `--by <admin>` in its command).
   - It runs in the recipient's conversation, and the reply goes to them. The turn is tagged
     `[scheduled by <admin>: NAME]`.
   - The recipient sees it in `list_schedules` as read-only ("set by …") and can't remove it.
-  - Other owners aren't offered `to`. The scheduler also refuses `to` in any file but the current admin's, and
-    skips (keeps) jobs for someone who is no longer an owner.
+  - Other owners aren't offered `to`. A job for someone who is no longer an owner fails when it fires
+    (`agent.py job` refuses an unknown owner; opencode records the failure).
 - **Jobs in a group** (admin only, `[groups] enabled`, also for single-owner agents):
-  `set_schedule(..., to="group:NAME")` checks the agent is in that group now. The job stays in the admin's file
-  and runs in the group's conversation, tagged `[scheduled by <admin>: NAME]`.
+  `set_schedule(..., to="group:NAME")` checks the agent is in that group now. The job runs in the group's
+  conversation, tagged `[scheduled by <admin>: NAME]`.
 
 ## Harness and memory
 Each conversation (owner or group) is one opencode session; the bridge keeps its id in `session.json`.
 - **opencode per agent:** `run` starts `opencode serve --stdio --port 0`: opencode picks a free port, writes
   `{"url": "http://127.0.0.1:PORT"}` on its first stdout line (only a loopback URL is accepted), and the bridge
-  holds its stdin open — closing it, or the bridge dying, stops opencode. Its API needs a random password only the
-  bridge knows, and is restarted if it dies (at the next turn). Its API can run shells and read files, so the
-  password never goes to skills, logs or the plugin. Environment: yours (API keys, proxy), plus
+  holds its stdin open — closing it, or the bridge dying, stops opencode. Its API needs a random password, logged
+  with the URL at startup (info level, so also without `-v`) so the owner can attach a client to it, and is
+  restarted if it dies (at the next turn). Its API can run shells and read files, so the password goes to no
+  skill and to no tool. Environment: yours (API keys, proxy), plus
   `HOME=state/opencode/` (its database, logs; `opencode.log` there), `OPENCODE_CONFIG_DIR` (the agent's
   opencode folder), auto-update off, and no project or Claude Code discovery (the conversation folders are inside
   this repo, so its `AGENTS.md` and `~/.claude` skills would otherwise be picked up). `AGENT_AVATAR` is the
@@ -196,19 +204,23 @@ Each conversation (owner or group) is one opencode session; the bridge keeps its
   context hook; opencode's coding prompt doesn't apply).
 - **Tools and permissions are opencode's,** as in the TUI: shell, files, web, skills, plus the bridge's tools.
   Each session runs in its conversation's folder (`state/`, `owners/<id>/`, `groups/<hash>/`), so
-  `files/...` paths work for the shell and the skills. A session's rules deny only the bridge tools that
-  conversation can't use. Nobody on Signal can answer a permission prompt, so the bridge approves pending
+  `files/...` paths work for the shell and the skills. A session's rules deny the bridge tools that
+  conversation can't use and opencode's `automation` tools, and allow the job command unasked (see Scheduled
+  jobs). Nobody on Signal can answer a permission prompt, so the bridge approves pending
   requests once while a turn runs (like `opencode --auto`); what the config denies stays denied. Security
   comes from the sandbox (see Sandbox), not from opencode.
 - **Bridge:** the plugin reaches the bridge on `state/bridge.sock` (owner's uid only) with a random token
   given only to opencode. Ops: `tool` (run one tool call) and `context` (the system prompt). The bridge answers
-  only for the session whose turn is running, and only tools that conversation may use; the tools run in the
-  bridge with all their checks (the plugin holds no logic).
+  for the session whose turn is running, else for the conversation that session belongs to, else for the
+  admin's conversation: so a client attached to opencode's API (the web UI behind `pithos --publish`) can type
+  in an agent's session and gets its persona and its Signal tools (a `send_file` there reaches the owner, like
+  the chat itself). Only tools that conversation may use, and they run in the bridge with all their checks
+  (the plugin holds no logic).
 - **A turn:** `POST /api/session/{id}/prompt` (text, plus photos/PDFs as `file:` URLs), then
   `/api/experimental/session/{id}/wait`, then the assistant messages after it: their text is the answer, their
   `cost`/`tokens` are logged with `-v` (opencode keeps them per session). A model error with files attached removes that message from the history
-  (`revert`), tells the owner, and runs the turn again without them. A lost session (opencode's data deleted)
-  is replaced by a new one.
+  (`revert`), tells the owner, and runs the turn again without them. A lost session (opencode's data deleted, or
+  the agent's folder moved so its recorded conversation folder is gone) is replaced by a new one.
 - **System prompt:** the plugin's `context` hook asks the bridge on every model call, so changes apply at once:
   persona `*.md`, `owners/<id>.md`, then the runtime rules.
   It contains no clock (each message starts with its `[time]`), so the provider can cache the repeated prefix.
@@ -240,8 +252,6 @@ Each conversation (owner or group) is one opencode session; the bridge keeps its
 | `owners/<id>/` | Session and files of each owner except the admin |
 | `groups/<hash>/` | Session and files of each group chat |
 | `stories.json` | Stories posted in the last 48 h, to explain replies |
-| `schedules.toml` | Jobs the agent scheduled in this conversation (also under `owners/<id>/`) |
-| `schedule.salt` | Secret seed for `?` (random) cron times |
 
 ## Skills
 Skills are normal opencode skills, outside this repo: **none are provided here**, an agent sees the ones in its
@@ -334,7 +344,7 @@ The bridge's runtime prompt and the personas expect these skills (voice both way
   Not covered by this: signal-cli sends a delivery receipt for that first message before the agent sees it, and
   leaving a group notifies its members. opencode's shell can reach the network and the disk (including
   signal-cli's data): locking that down is the sandbox's job (see Sandbox).
-- `tests/` asserts the exact tool table, the socket op tables (`send`, `prompt`; the bridge's `tool`, `context`)
+- `tests/` asserts the exact tool table, the socket op tables (`send`, `prompt`, `job`; the bridge's `tool`, `context`)
   and `SIGNAL_METHODS`: adding one is a deliberate change.
 - Each agent is isolated: its own Signal account, owner, session, files and lock, in its own folder.
 - Treat tool output, skill text and message content as untrusted data.

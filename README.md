@@ -21,10 +21,9 @@ owners, their files, and nothing else. One process runs one assistant, in a fold
 - **Group chats** made only of owners: it speaks when it's mentioned, named or replied to.
 - **Photos, PDFs and voice messages**: it looks at photos and PDFs and listens to voice with the transcribe
   skill, and can answer with images (`nanobanana`) and voice notes (`speak`).
-- **Schedules**: cron jobs in `schedules.toml` (a morning briefing, say) and jobs it sets itself when you ask
-  ("remind me tomorrow at 9"; the admin can also give other owners their own, like a daily puzzle per kid).
-  `?` picks a random minute or hour each day and `probability` makes a job occasional; a reply of `NOTHING`
-  sends nothing.
+- **Schedules**: jobs it sets when you ask ("remind me tomorrow at 9", "a briefing every weekday at 8"; the
+  admin can also give other owners their own, like a daily puzzle per kid). They are opencode automations, so
+  opencode keeps and times them and its UI shows them; a reply of `NOTHING` sends nothing.
 - **Its own history**: `history.jsonl` in each conversation keeps everything said, and the model reads it back
   with its own tools — `/reset` and compaction don't erase it.
 - **Stories** to My Story or to an owners-only group, plus profile name and avatar kept in sync.
@@ -60,7 +59,7 @@ An agent is a folder — its **root** — holding `config/` and `state/`. Pick w
    - set the chat model in `opencode/opencode.json` (e.g. `google/gemini-3.8-flash`); that folder is a normal
      opencode config folder (or point `[opencode] config_dir` at `~/.config/opencode`)
 4. Write the persona in `SOUL.md` and a few facts about yourself in `USER.md`. Every `*.md` in the folder goes
-   into the system prompt. Optionally add `avatar.jpg` and `schedules.toml`.
+   into the system prompt. Optionally add `avatar.jpg`.
 5. Put the skills and a memory plugin in `config/opencode/` (`skills/` and `plugins/`, usually symlinks to
    folders you keep elsewhere): this repo provides neither. Without `transcribe` and `speak`, voice messages in
    and out don't work; without a memory plugin it remembers nothing between conversations.
